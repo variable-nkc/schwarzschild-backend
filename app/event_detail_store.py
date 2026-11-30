@@ -6,6 +6,21 @@ Dan, 2026-11-16). Reads the poc_base mirror's gdelt_events_core
 directed dyad over the 28 days ending at an as-of, and returns
 aggregates only — no raw event rows leave the backend:
 
+Two interchangeable sources (Dan, 2026-11-30): the poc_base
+mirror (source="mirror", the original) and the Event Detail
+slim store (source="slim") built by the data-platform repo's
+event_detail_store_build — the same events projected to the
+columns read here (ed_events / ed_geos / ed_actors /
+ed_domains, with gdelt_codes_country and
+gdelt_codes_actor_subtype carried verbatim). The slim store's
+two encodings are undone at load: ed_events.d is a Julian-day
+integer (decoded as date(d + 0.5)), and an event's
+actor2_parent_code is the actor's own parent_code on
+ed_actors (verified identical on every event of the span,
+2026-11-25), so the row dicts the payload builders see are
+identical either way. The endpoints choose the source;
+fetch_* default to the mirror.
+
 - map points (city/state-level geos): event counts, reporting
   volume (summed min_num_mentions), mean first-mention tone, and
   the Lund composition of the location's mapped events;
@@ -176,6 +191,24 @@ WINDOWS = (7, 28)
 #: (mirrors dev_dda_store.ACTION_SETS).
 SET_ORDER = ("escalatory", "instability", "stability",
              "deescalatory", "critical_incidents")
+
+#: Store kinds the queries below can read (see the module
+#: docstring): the poc_base mirror and the Event Detail slim
+#: store.
+SOURCES = ("mirror", "slim")
+
+#: ed_events.d encodes a date as floor(julianday(date)) —
+#: the slim-store builder's encode_date (toordinal() +
+#: 1721424). Decoding is the exact inverse.
+_ED_DATE_OFFSET = 1721424
+
+
+def _encode_ed_date(iso: str) -> int:
+    return date.fromisoformat(iso).toordinal() + _ED_DATE_OFFSET
+
+
+def _decode_ed_date(d: int) -> str:
+    return date.fromordinal(d - _ED_DATE_OFFSET).isoformat()
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -669,6 +702,7 @@ def _adm1_labels(
     conn: sqlite3.Connection,
     rows: list[dict],
     adm1_compare: list[dict],
+    source: str = "mirror",
 ) -> None:
     """Attach a display label ("Moscow (RS48)") to each ADM1
     row: users do not know ADM1 codes (Dan, 2026-11-16). Name
@@ -682,9 +716,10 @@ def _adm1_labels(
     if not adm1_compare:
         return
     wanted = [row["adm1"] for row in adm1_compare]
+    geos = "ed_geos" if source == "slim" else "gdelt_geos"
     state_names: dict[str, str] = {}
     for adm1_code, full_name in conn.execute(
-        "SELECT adm1_code, full_name FROM gdelt_geos "
+        f"SELECT adm1_code, full_name FROM {geos} "
         "WHERE type_code IN ('WORLD_STATE', 'US_STATE') "
         f"AND adm1_code IN ({','.join('?' * len(wanted))})",
         wanted,
@@ -721,13 +756,15 @@ def fetch_event_detail(
     iso2: str,
     as_of: str | None,
     sets: dict[str, set[str]] | None = None,
+    source: str = "mirror",
 ) -> dict:
     """Aggregates for one dyad over the 28 days ending at as_of
-    (default: the dyad's latest event date in the mirror).
+    (default: the dyad's latest event date in the store).
     `sets` is optional CAMEO set membership for the set-shares
-    block; None leaves set_shares None in every window."""
+    block; None leaves set_shares None in every window.
+    `source` selects the store kind (see SOURCES)."""
     clean = clean_simplexes(simplexes)
-    as_of = _resolve_as_of(conn, iso1, iso2, as_of)
+    as_of = _resolve_as_of(conn, iso1, iso2, as_of, source)
     if as_of is None:
         return {
             "iso1": iso1, "iso2": iso2, "as_of": None,
@@ -738,7 +775,7 @@ def fetch_event_detail(
         }
     rows, start28, start7, subtype_labels = _load_rows(
         conn, iso1, iso2, as_of,
-        max_events=config.event_detail_max_events())
+        max_events=config.event_detail_max_events(), source=source)
 
     names1 = {r["actor1_name"] for r in rows if r["actor1_name"]}
     names2 = {r["actor2_name"] for r in rows if r["actor2_name"]}
@@ -773,7 +810,7 @@ def fetch_event_detail(
             key=lambda kv: (-kv[1].n, kv[0])
         )[:8]
     ]
-    _adm1_labels(conn, rows, adm1_compare)
+    _adm1_labels(conn, rows, adm1_compare, source)
     return {
         "iso1": iso1, "iso2": iso2, "as_of": as_of,
         "windows": windows, "adm1_compare": adm1_compare,
@@ -782,10 +819,18 @@ def fetch_event_detail(
 
 def _resolve_as_of(
     conn: sqlite3.Connection, iso1: str, iso2: str,
-    as_of: str | None,
+    as_of: str | None, source: str = "mirror",
 ) -> str | None:
     if as_of is not None:
         return as_of
+    if source == "slim":
+        row = conn.execute(
+            "SELECT max(d) FROM ed_events "
+            "WHERE iso1 = ? AND iso2 = ?",
+            (iso1, iso2),
+        ).fetchone()
+        return _decode_ed_date(row[0]) \
+            if row and row[0] is not None else None
     row = conn.execute(
         "SELECT max(event_date) FROM gdelt_events_core "
         "WHERE actor1_country_code = ? AND actor2_country_code = ?",
@@ -796,7 +841,7 @@ def _resolve_as_of(
 
 def _load_rows(
     conn: sqlite3.Connection, iso1: str, iso2: str, as_of: str,
-    max_events: int = 0,
+    max_events: int = 0, source: str = "mirror",
 ) -> tuple[list[dict], str, str, dict[str, str]]:
     """Fetch and resolve one dyad's 28-day slice ending at
     as_of (a concrete date): the geo restriction applied,
@@ -809,42 +854,82 @@ def _load_rows(
     the dyad's rows in the window runs first and an
     over-cap slice raises EventDetailLimitExceeded
     before any heavy work happens."""
+    if source not in SOURCES:
+        raise ValueError(f"unknown event detail source {source!r}")
     end = date.fromisoformat(as_of)
     start28 = (end - timedelta(days=27)).isoformat()
     start7 = (end - timedelta(days=6)).isoformat()
 
     if max_events:
-        n_slice = conn.execute(
-            "SELECT count(*) FROM gdelt_events_core "
-            "WHERE event_date BETWEEN ? AND ? "
-            "AND actor1_country_code = ? "
-            "AND actor2_country_code = ?",
-            (start28, as_of, iso1, iso2),
-        ).fetchone()[0]
+        if source == "slim":
+            n_slice = conn.execute(
+                "SELECT count(*) FROM ed_events "
+                "WHERE d BETWEEN ? AND ? "
+                "AND iso1 = ? AND iso2 = ?",
+                (_encode_ed_date(start28),
+                 _encode_ed_date(as_of), iso1, iso2),
+            ).fetchone()[0]
+        else:
+            n_slice = conn.execute(
+                "SELECT count(*) FROM gdelt_events_core "
+                "WHERE event_date BETWEEN ? AND ? "
+                "AND actor1_country_code = ? "
+                "AND actor2_country_code = ?",
+                (start28, as_of, iso1, iso2),
+            ).fetchone()[0]
         if n_slice > max_events:
             raise EventDetailLimitExceeded(
                 n_slice, max_events)
 
-    raw = conn.execute(
-        """
-        SELECT e.event_date AS d, e.cameo_code AS cameo_code,
-               CAST(e.geo_id AS INTEGER) AS geo_id,
-               g.full_name AS geo_name, g.adm1_code AS adm1,
-               g.type_code AS geo_type, g.latitude AS lat,
-               g.longitude AS lon, g.country_code AS geo_country,
-               e.actor1_id AS a1, e.actor2_id AS a2,
-               e.actor2_parent_code AS parent2,
-               e.min_num_sources AS sources,
-               e.min_num_articles AS articles,
-               e.min_num_mentions AS mentions,
-               e.init_avg_tone AS tone, e.init_source_url AS url
-        FROM gdelt_events_core e
-        LEFT JOIN gdelt_geos g ON g.id = CAST(e.geo_id AS INTEGER)
-        WHERE e.event_date BETWEEN ? AND ?
-          AND e.actor1_country_code = ? AND e.actor2_country_code = ?
-        """,
-        (start28, as_of, iso1, iso2),
-    ).fetchall()
+    if source == "slim":
+        # The slim store's projections of the same slice: the
+        # date decodes from its Julian-day integer, the outlet
+        # domain comes from the dictionary (the builder applied
+        # this module's extraction rule at build time), and
+        # parent2 is filled from ed_actors below — it is not an
+        # ed_events column.
+        raw = conn.execute(
+            """
+            SELECT date(e.d + 0.5) AS d, e.cameo AS cameo_code,
+                   e.geo_id AS geo_id,
+                   g.full_name AS geo_name, g.adm1_code AS adm1,
+                   g.type_code AS geo_type, g.latitude AS lat,
+                   g.longitude AS lon, g.country_code AS geo_country,
+                   e.a1 AS a1, e.a2 AS a2,
+                   e.sources AS sources,
+                   e.articles AS articles,
+                   e.mentions AS mentions,
+                   e.tone AS tone, dom.domain AS domain
+            FROM ed_events e
+            LEFT JOIN ed_geos g ON g.id = e.geo_id
+            LEFT JOIN ed_domains dom ON dom.id = e.domain_id
+            WHERE e.d BETWEEN ? AND ?
+              AND e.iso1 = ? AND e.iso2 = ?
+            """,
+            (_encode_ed_date(start28), _encode_ed_date(as_of),
+             iso1, iso2),
+        ).fetchall()
+    else:
+        raw = conn.execute(
+            """
+            SELECT e.event_date AS d, e.cameo_code AS cameo_code,
+                   CAST(e.geo_id AS INTEGER) AS geo_id,
+                   g.full_name AS geo_name, g.adm1_code AS adm1,
+                   g.type_code AS geo_type, g.latitude AS lat,
+                   g.longitude AS lon, g.country_code AS geo_country,
+                   e.actor1_id AS a1, e.actor2_id AS a2,
+                   e.actor2_parent_code AS parent2,
+                   e.min_num_sources AS sources,
+                   e.min_num_articles AS articles,
+                   e.min_num_mentions AS mentions,
+                   e.init_avg_tone AS tone, e.init_source_url AS url
+            FROM gdelt_events_core e
+            LEFT JOIN gdelt_geos g ON g.id = CAST(e.geo_id AS INTEGER)
+            WHERE e.event_date BETWEEN ? AND ?
+              AND e.actor1_country_code = ? AND e.actor2_country_code = ?
+            """,
+            (start28, as_of, iso1, iso2),
+        ).fetchall()
     # Geo restriction (Dan, 2026-11-16): only events located in
     # the source or target country; third-country locations and
     # unresolved geos are excluded from every panel.
@@ -871,12 +956,24 @@ def _load_rows(
                 "INSERT INTO _want_actors VALUES (?)",
                 [(aid,) for aid in wanted],
             )
-            for aid, name, sub in conn.execute(
-                "SELECT a.id, a.full_name, a.subtype1_code "
-                "FROM gdelt_actors a "
-                "JOIN _want_actors w ON w.id = a.id"
-            ):
-                actors[aid] = {"name": name, "subtype": sub}
+            if source == "slim":
+                actor_rows = conn.execute(
+                    "SELECT a.id, a.full_name, a.subtype1_code, "
+                    "a.parent_code "
+                    "FROM ed_actors a "
+                    "JOIN _want_actors w ON w.id = a.id"
+                )
+                for aid, name, sub, parent in actor_rows:
+                    actors[aid] = {"name": name, "subtype": sub,
+                                   "parent": parent}
+            else:
+                actor_rows = conn.execute(
+                    "SELECT a.id, a.full_name, a.subtype1_code "
+                    "FROM gdelt_actors a "
+                    "JOIN _want_actors w ON w.id = a.id"
+                )
+                for aid, name, sub in actor_rows:
+                    actors[aid] = {"name": name, "subtype": sub}
         finally:
             conn.execute("DROP TABLE IF EXISTS _want_actors")
     for r in rows:
@@ -885,14 +982,20 @@ def _load_rows(
         r["actor1_name"] = a1.get("name")
         r["actor1_subtype"] = a1.get("subtype")
         r["actor2_name"] = a2.get("name")
-        url = r["url"] or ""
-        domain = (
-            url.split("://", 1)[-1].split("/", 1)[0].lower()
-            if "://" in url else None
-        )
-        if domain and domain.startswith("www."):
-            domain = domain[4:]
-        r["domain"] = domain
+        if source == "slim":
+            # parent2 is the actor's own parent_code in the
+            # slim store (see the module docstring); the domain
+            # already came from the ed_domains join.
+            r["parent2"] = a2.get("parent")
+        else:
+            url = r["url"] or ""
+            domain = (
+                url.split("://", 1)[-1].split("/", 1)[0].lower()
+                if "://" in url else None
+            )
+            if domain and domain.startswith("www."):
+                domain = domain[4:]
+            r["domain"] = domain
 
     subtype_labels = {
         r[0]: r[1]
@@ -930,6 +1033,7 @@ def fetch_group_detail(
     key: str,
     sets: dict[str, set[str]] | None = None,
     labels: dict[str, str] | None = None,
+    source: str = "mirror",
 ) -> dict:
     """CAMEO-level summary for one group on the Event detail
     page (Dan, 2026-11-16): the group's events in the
@@ -943,7 +1047,7 @@ def fetch_group_detail(
     if kind not in GROUP_KINDS:
         raise ValueError(f"unknown group kind {kind!r}")
     clean = clean_simplexes(simplexes)
-    as_of = _resolve_as_of(conn, iso1, iso2, as_of)
+    as_of = _resolve_as_of(conn, iso1, iso2, as_of, source)
     base = {"iso1": iso1, "iso2": iso2, "as_of": as_of,
             "window": window, "kind": kind, "key": key,
             "label": key, "n_events": 0, "first_date": None,
@@ -952,7 +1056,7 @@ def fetch_group_detail(
         return base
     rows, start28, start7, subtype_labels = _load_rows(
         conn, iso1, iso2, as_of,
-        max_events=config.event_detail_max_events())
+        max_events=config.event_detail_max_events(), source=source)
     start = start7 if window == 7 else start28
     sub = [r for r in rows if r["d"] >= start]
 

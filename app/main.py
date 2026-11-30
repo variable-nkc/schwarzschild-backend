@@ -61,6 +61,7 @@ version). See ``app/versioning.py`` for strict vs warn behaviour.
 
 import datetime
 import sqlite3
+from pathlib import Path
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -175,6 +176,42 @@ def _db_required(provenance: Provenance, path: object) -> JSONResponse | None:
             },
         ).model_dump(),
     )
+
+
+def _event_detail_db() -> tuple[Path | None, str, bool]:
+    """Resolve the Event Detail endpoints' database (Dan,
+    2026-11-30). Returns (path, source, fell_back): the slim
+    event store (EVENT_DETAIL_SQLITE) when it is configured
+    and the file exists; otherwise the poc_base mirror
+    (MIRROR_SQLITE), with fell_back True when a slim store was
+    configured but its file was not found — the caller names
+    the fallback in the provenance, so a stale slim-store
+    config cannot silently change what serves. (None, ...) only
+    when no database is configured at all; a configured-but-
+    missing slim path is returned as-is so the caller's
+    existence check reports it as not found."""
+    slim = config.event_detail_path()
+    if slim is not None and slim.exists():
+        return slim, "slim", False
+    mirror = config.mirror_path()
+    if mirror is not None:
+        return mirror, "mirror", slim is not None
+    if slim is not None:
+        return slim, "slim", False
+    return None, "mirror", False
+
+
+def _event_detail_served_note(source: str, fell_back: bool) -> str:
+    """The provenance clause naming what served Event Detail."""
+    if source == "slim":
+        return "Event detail served from the slim event store."
+    if fell_back:
+        return (
+            "Event detail served from the poc_base mirror "
+            "(EVENT_DETAIL_SQLITE is configured but its file "
+            "was not found — mirror fallback)."
+        )
+    return "Event detail served from the poc_base mirror."
 
 
 def _ok(
@@ -794,30 +831,32 @@ def create_app() -> FastAPI:
             description="Expected payload contract version.",
         ),
     ) -> JSONResponse | dict:
-        # DEV ONLY: event-level aggregates for one dyad from
-        # the poc_base mirror (Event detail page, Dan
-        # 2026-11-16): map points, ADM1 counts, named actors,
-        # sectors, tone, outlets, actor compositions, subtype
-        # rollup and CAMEO set shares over the 7/28 days
-        # ending at the as-of. Needs the mirror AND the
-        # simplexes file (the Lund crosswalk the rest of the
-        # backend serves); either unset means 503, same
-        # discipline as the other dev endpoints. The set
-        # shares additionally read DDA_SETS_JSON when it is
+        # DEV ONLY: event-level aggregates for one dyad
+        # (Event detail page, Dan 2026-11-16): map points,
+        # ADM1 counts, named actors, sectors, tone, outlets,
+        # actor compositions, subtype rollup and CAMEO set
+        # shares over the 7/28 days ending at the as-of.
+        # Served from the slim event store when
+        # EVENT_DETAIL_SQLITE is configured and present, else
+        # from the poc_base mirror (Dan, 2026-11-30 — see
+        # _event_detail_db); the provenance names which. Needs
+        # a database AND the simplexes file (the Lund crosswalk
+        # the rest of the backend serves); either unset means
+        # 503, same discipline as the other dev endpoints. The
+        # set shares additionally read DDA_SETS_JSON when it is
         # configured — without it (or with an unreadable
         # file) only that block degrades to null; the page
         # shows a note. Same version gate.
         from . import event_detail_store
 
-        mirror = config.mirror_path()
+        db, source, fell_back = _event_detail_db()
         simplexes_p = config.dda_simplexes_path()
-        if mirror is None or simplexes_p is None:
-            missing = [
-                n
-                for n, p in (("MIRROR_SQLITE", mirror),
-                             ("DDA_SIMPLEXES_JSON", simplexes_p))
-                if p is None
-            ]
+        if db is None or simplexes_p is None:
+            missing = []
+            if db is None:
+                missing += ["EVENT_DETAIL_SQLITE", "MIRROR_SQLITE"]
+            if simplexes_p is None:
+                missing.append("DDA_SIMPLEXES_JSON")
             provenance = Provenance(
                 source="dev",
                 message="DEV ONLY — not part of the v1 contract. "
@@ -832,18 +871,20 @@ def create_app() -> FastAPI:
             )
         provenance = Provenance(
             source="dev",
-            message="DEV ONLY — not part of the v1 contract.",
+            message="DEV ONLY — not part of the v1 contract. "
+            + _event_detail_served_note(source, fell_back),
         )
         warnings, error = _version_gate(provenance, api_version)
         if error is not None:
             return error
-        if not mirror.exists() or not simplexes_p.exists():
+        if not db.exists() or not simplexes_p.exists():
             return _fail(
                 provenance, warnings, 503, "db_missing",
-                "Configured mirror or simplexes file not found.",
+                "Configured event-detail database or simplexes "
+                "file not found.",
             )
         try:
-            conn = event_detail_store.connect(mirror)
+            conn = event_detail_store.connect(db)
             try:
                 simplexes = dev_dda_store.load_simplexes(simplexes_p)
                 sets = None
@@ -854,7 +895,8 @@ def create_app() -> FastAPI:
                     except (OSError, ValueError):
                         sets = None
                 data = event_detail_store.fetch_event_detail(
-                    conn, simplexes, iso1, iso2, as_of, sets=sets)
+                    conn, simplexes, iso1, iso2, as_of, sets=sets,
+                    source=source)
             finally:
                 conn.close()
         except event_detail_store.EventDetailLimitExceeded \
@@ -866,7 +908,7 @@ def create_app() -> FastAPI:
         except (sqlite3.Error, OSError, ValueError) as exc:
             return _fail(
                 provenance, warnings, 503, "db_error",
-                f"Could not read mirror: {exc}",
+                f"Could not read event detail database: {exc}",
             )
         return _ok(provenance, warnings, data)
 
@@ -890,20 +932,20 @@ def create_app() -> FastAPI:
         # the Event detail page (Dan, 2026-11-16) — the
         # group's events in the window counted per CAMEO
         # code with first/last observed dates; counts and
-        # dates only. Same mirror + simplexes gate as
-        # /dev/event-detail; kind=set additionally needs
+        # dates only. Same database + simplexes gate as
+        # /dev/event-detail (slim store preferred, mirror
+        # fallback); kind=set additionally needs
         # DDA_SETS_JSON. A malformed key is a 400.
         from . import event_detail_store
 
-        mirror = config.mirror_path()
+        db, source, fell_back = _event_detail_db()
         simplexes_p = config.dda_simplexes_path()
-        if mirror is None or simplexes_p is None:
-            missing = [
-                n
-                for n, p in (("MIRROR_SQLITE", mirror),
-                             ("DDA_SIMPLEXES_JSON", simplexes_p))
-                if p is None
-            ]
+        if db is None or simplexes_p is None:
+            missing = []
+            if db is None:
+                missing += ["EVENT_DETAIL_SQLITE", "MIRROR_SQLITE"]
+            if simplexes_p is None:
+                missing.append("DDA_SIMPLEXES_JSON")
             provenance = Provenance(
                 source="dev",
                 message="DEV ONLY — not part of the v1 contract. "
@@ -918,18 +960,20 @@ def create_app() -> FastAPI:
             )
         provenance = Provenance(
             source="dev",
-            message="DEV ONLY — not part of the v1 contract.",
+            message="DEV ONLY — not part of the v1 contract. "
+            + _event_detail_served_note(source, fell_back),
         )
         warnings, error = _version_gate(provenance, api_version)
         if error is not None:
             return error
-        if not mirror.exists() or not simplexes_p.exists():
+        if not db.exists() or not simplexes_p.exists():
             return _fail(
                 provenance, warnings, 503, "db_missing",
-                "Configured mirror or simplexes file not found.",
+                "Configured event-detail database or simplexes "
+                "file not found.",
             )
         try:
-            conn = event_detail_store.connect(mirror)
+            conn = event_detail_store.connect(db)
             try:
                 simplexes = dev_dda_store.load_simplexes(simplexes_p)
                 sets = None
@@ -953,7 +997,7 @@ def create_app() -> FastAPI:
                 data = event_detail_store.fetch_group_detail(
                     conn, simplexes, iso1, iso2, as_of,
                     int(window), kind, key, sets=sets,
-                    labels=labels)
+                    labels=labels, source=source)
             finally:
                 conn.close()
         except event_detail_store.EventDetailLimitExceeded \
@@ -970,7 +1014,7 @@ def create_app() -> FastAPI:
         except (sqlite3.Error, OSError) as exc:
             return _fail(
                 provenance, warnings, 503, "db_error",
-                f"Could not read mirror: {exc}",
+                f"Could not read event detail database: {exc}",
             )
         return _ok(provenance, warnings, data)
 

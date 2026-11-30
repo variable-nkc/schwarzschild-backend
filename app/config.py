@@ -166,6 +166,23 @@ def mirror_path() -> Path | None:
     return Path(raw) if raw else None
 
 
+def event_detail_path() -> Path | None:
+    """Return the configured Event Detail slim-store path, or None.
+
+    DEV ONLY (Dan, 2026-11-30): the slim event store
+    (event_details.sqlite) built by the data-platform repo's
+    event_detail_store_build, invoked from build_sqlite_mirror.py
+    (SCHWARZSCHILD_EVENT_DETAIL_SQLITE on that side). When this
+    is configured AND the file exists, /dev/event-detail and
+    /dev/event-detail/group serve from it; when configured but
+    the file is missing, they fall back to the mirror
+    (MIRROR_SQLITE) and the payload provenance says so; when
+    unset, they serve from the mirror exactly as before.
+    """
+    raw = os.getenv("EVENT_DETAIL_SQLITE", "").strip()
+    return Path(raw) if raw else None
+
+
 def event_detail_max_events() -> int:
     """Return the EVENT_DETAIL_MAX_EVENTS cap, or 0.
 
