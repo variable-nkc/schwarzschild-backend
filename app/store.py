@@ -19,6 +19,7 @@ from .config import (
     BOOLEAN_COLUMNS,
     LABEL_PRIORITY,
     SETS,
+    dda_db,
     dda_path,
     dda_sets_path,
     predictive_path,
@@ -112,6 +113,16 @@ def _attach_predictive(rows: list[dict]) -> list[dict]:
 _SETS_BY_PATH: dict[str, dict[str, set[str]]] = {}
 
 
+def _dda_db_path() -> Path | None:
+    """The DDA-serving database path (config.dda_db).
+
+    The slim event store serves when configured and present,
+    else the sidecar; support counts read the same dda table
+    either way (Dan, 2026-11-30).
+    """
+    return dda_db()[0]
+
+
 def _action_sets() -> dict[str, set[str]] | None:
     """CAMEO action-set membership for support counts, or None.
 
@@ -120,7 +131,7 @@ def _action_sets() -> dict[str, set[str]] | None:
     The parsed sets are cached per path for the process lifetime —
     the file is a deployment constant.
     """
-    dp, sp = dda_path(), dda_sets_path()
+    dp, sp = _dda_db_path(), dda_sets_path()
     if dp is None or sp is None or not dp.exists() or not sp.exists():
         return None
     key = str(sp)
@@ -278,7 +289,7 @@ def _attach_support(rows: list[dict]) -> list[dict]:
     sets = _action_sets()
     if sets is None:
         return rows
-    dp = dda_path()
+    dp = _dda_db_path()
     assert dp is not None  # _action_sets() has just verified it
     cache: dict[tuple[str, str, str], list[str]] = {}
     with _connect(dp) as conn:
@@ -368,7 +379,7 @@ def fetch_predictive_sets(iso1: str, iso2: str) -> dict | None:
     # changes this payload's shape.
     sets = _action_sets()
     if sets is not None and out:
-        dp = dda_path()
+        dp = _dda_db_path()
         assert dp is not None  # _action_sets() has just verified it
         with _connect(dp) as conn:
             for name, srows in out.items():

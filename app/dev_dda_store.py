@@ -78,12 +78,53 @@ def connect(path: Path) -> sqlite3.Connection:
 
 
 def fetch_sidecar_meta(conn: sqlite3.Connection) -> dict:
-    """The sidecar's own stamp (_sidecar_meta), or {} when absent."""
+    """The serving file's own stamp, or {} when it has none.
+
+    The sidecar stamps _sidecar_meta and is returned as-is.
+    The slim event store — which carries the same dda table
+    (Dan, 2026-11-30) — stamps _ed_meta instead; its stamp is
+    mapped into the sidecar idiom so callers see one shape:
+    built_at_utc and source_dump carry over (the slim
+    builder's source_dump is its source database name),
+    dda_rows comes from rows:dda, obs_min / obs_max are read
+    from the dda table itself (the slim stamp does not record
+    them), source_db / builder ride along, and served_from
+    names the slim store as what served.
+    """
     try:
-        rows = conn.execute("SELECT key, value FROM _sidecar_meta").fetchall()
+        rows = conn.execute(
+            "SELECT key, value FROM _sidecar_meta").fetchall()
+    except sqlite3.Error:
+        rows = []
+    if rows:
+        return {r["key"]: r["value"] for r in rows}
+    try:
+        ed = {
+            r["key"]: r["value"]
+            for r in conn.execute(
+                "SELECT key, value FROM _ed_meta").fetchall()
+        }
     except sqlite3.Error:
         return {}
-    return {r["key"]: r["value"] for r in rows}
+    if not ed:
+        return {}
+    meta: dict = {"served_from": "slim event store"}
+    for key in ("source_dump", "built_at_utc", "source_db",
+                "builder"):
+        if ed.get(key) is not None:
+            meta[key] = ed[key]
+    if ed.get("rows:dda") is not None:
+        meta["dda_rows"] = ed["rows:dda"]
+    try:
+        lo, hi = conn.execute(
+            "SELECT MIN(obs_date), MAX(obs_date) FROM dda"
+        ).fetchone()
+        if lo is not None:
+            meta["obs_min"] = lo
+            meta["obs_max"] = hi
+    except sqlite3.Error:
+        pass
+    return meta
 
 
 def load_sets(path: Path) -> dict[str, set[str]]:

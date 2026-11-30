@@ -120,7 +120,15 @@ def predictive_path() -> Path | None:
 # like rollup_path above; unset means the dev endpoints 503.
 
 def dda_path() -> Path | None:
-    """Return the configured DDA sidecar path, or None when unset."""
+    """Return the configured DDA sidecar path, or None when unset.
+
+    DDA *serving* resolves through dda_db() below (the slim
+    event store is preferred when configured); this raw path
+    remains the sidecar itself, and /dev/health reads it
+    directly — its cross-store checks stay on the sidecar
+    (Dan, 2026-11-30: health scoped out of the slim-store
+    adapters).
+    """
     raw = os.getenv("DDA_SQLITE", "").strip()
     return Path(raw) if raw else None
 
@@ -181,6 +189,31 @@ def event_detail_path() -> Path | None:
     """
     raw = os.getenv("EVENT_DETAIL_SQLITE", "").strip()
     return Path(raw) if raw else None
+
+
+def dda_db() -> tuple[Path | None, str, bool]:
+    """Resolve the database that serves DDA reads (Dan, 2026-11-30).
+
+    Returns (path, source, fell_back). The slim event store
+    (EVENT_DETAIL_SQLITE) carries the sidecar's dda table
+    verbatim, so when it is configured and the file exists it
+    serves DDA reads (source "slim"); otherwise the sidecar
+    (DDA_SQLITE, source "sidecar"), with fell_back True when a
+    slim store was configured but its file was not found. A
+    configured-but-missing slim path is returned as-is when no
+    sidecar is configured, so callers' existence checks report
+    it as not found; (None, ...) only when no DDA database is
+    configured at all.
+    """
+    slim = event_detail_path()
+    if slim is not None and slim.exists():
+        return slim, "slim", False
+    sidecar = dda_path()
+    if sidecar is not None:
+        return sidecar, "sidecar", slim is not None
+    if slim is not None:
+        return slim, "slim", False
+    return None, "sidecar", False
 
 
 def event_detail_max_events() -> int:

@@ -214,6 +214,24 @@ def _event_detail_served_note(source: str, fell_back: bool) -> str:
     return "Event detail served from the poc_base mirror."
 
 
+def _dda_served_note(source: str, fell_back: bool) -> str:
+    """The provenance clause naming what served DDA reads.
+
+    Appended to the dev endpoints' DEV ONLY message; empty
+    for a plain sidecar serve, so that message stays exactly
+    as it was before the slim-store adapter (Dan, 2026-11-30).
+    """
+    if source == "slim":
+        return " DDA served from the slim event store."
+    if fell_back:
+        return (
+            " DDA served from the sidecar (EVENT_DETAIL_SQLITE"
+            " is configured but its file was not found —"
+            " sidecar fallback)."
+        )
+    return ""
+
+
 def _ok(
     provenance: Provenance, warnings: list[VersionWarning], data: object
 ) -> dict:
@@ -528,7 +546,10 @@ def create_app() -> FastAPI:
     # promote them without the formalization step (VET_DDA_NEEDS.md
     # Part C). They exist to measure the spike shapes (Part D):
     # query plans, latencies, payload sizes, index requirements.
-    # They read the DDA sidecar (DDA_SQLITE) plus the CAMEO sets
+    # They read the DDA database — the slim event store's dda
+    # table when EVENT_DETAIL_SQLITE is configured and present,
+    # else the DDA sidecar (DDA_SQLITE); config.dda_db resolves
+    # it (Dan, 2026-11-30) — plus the CAMEO sets
     # (DDA_SETS_JSON); either unset means 503, same discipline as
     # the v1 data endpoints. Daily set shares are computed here
     # (see dev_dda_store) — a dev decision, flagged for
@@ -537,19 +558,24 @@ def create_app() -> FastAPI:
     from . import dev_dda_store
 
     def _dev_provenance() -> tuple[Provenance, object, object, object]:
-        """Sidecar + sets + simplexes paths, or a 503-grade provenance.
+        """DDA database + sets + simplexes paths, or 503 provenance.
 
         Returns (provenance, dda_path_or_None, sets_path_or_None,
-        simplexes_path_or_None). The simplexes file is read as a
-        CODE LIST ONLY (mapped set); its p-values are not read.
+        simplexes_path_or_None). The DDA database resolves
+        through config.dda_db (slim event store preferred, the
+        sidecar as fallback — Dan, 2026-11-30); the provenance
+        message names what served. The simplexes file is read
+        as a CODE LIST ONLY (mapped set); its p-values are not
+        read.
         """
-        dda = config.dda_path()
+        dda, source, fell_back = config.dda_db()
         sets_p = config.dda_sets_path()
         simplexes_p = config.dda_simplexes_path()
         if dda is None or sets_p is None or simplexes_p is None:
             missing = [
                 n
                 for n, p in (
+                    ("EVENT_DETAIL_SQLITE", dda),
                     ("DDA_SQLITE", dda),
                     ("DDA_SETS_JSON", sets_p),
                     ("DDA_SIMPLEXES_JSON", simplexes_p),
@@ -571,8 +597,8 @@ def create_app() -> FastAPI:
                 Provenance(
                     source="dda_sidecar",
                     message="DEV ONLY — not part of the v1 contract. "
-                    "Configured DDA sidecar, sets, or simplexes file "
-                    "not found.",
+                    "Configured DDA database, sets, or simplexes "
+                    "file not found.",
                 ),
                 None,
                 None,
@@ -581,7 +607,8 @@ def create_app() -> FastAPI:
         return (
             Provenance(
                 source="dda_sidecar",
-                message="DEV ONLY — not part of the v1 contract.",
+                message="DEV ONLY — not part of the v1 contract."
+                + _dda_served_note(source, fell_back),
             ),
             dda,
             sets_p,
@@ -1167,12 +1194,17 @@ def create_app() -> FastAPI:
         )
 
     def _lc_dda() -> tuple[Provenance, object, object]:
-        """Sidecar + mapped-list paths + LC provenance.
+        """DDA database + mapped-list paths + LC provenance.
 
-        LC-07 needs DDA_SQLITE and DDA_SIMPLEXES_JSON only (the
-        mapped code list); it does not need DDA_SETS_JSON.
+        LC-07 needs the DDA database and DDA_SIMPLEXES_JSON
+        only (the mapped code list); it does not need
+        DDA_SETS_JSON. The database resolves through
+        config.dda_db (slim event store preferred, sidecar
+        fallback — Dan, 2026-11-30); the LC provenance message
+        stays the fixed LC string, and LC-07's payload stamp
+        (fetch_sidecar_meta) names what served.
         """
-        dda = config.dda_path()
+        dda, _source, _fell_back = config.dda_db()
         simplexes_p = config.dda_simplexes_path()
         if dda is None or simplexes_p is None:
             return (
