@@ -162,6 +162,39 @@ def _sets(client: TestClient, iso1: str, iso2: str) -> dict:
     return resp.json()["data"]["predictive_sets"]
 
 
+def test_bulk_basic_drops_realized_and_support(
+    client: TestClient, predictive_path_fixture: Path,
+    dda_path_fixture: Path, sets_path_fixture: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bulk form's basic=1 (Scan — Interest quick
+    load): the predictive rows keep their served
+    values (exc45 identical to the single form's) but
+    carry neither realized_45d nor the support keys —
+    the DDA-derived layer is skipped, not nulled."""
+    _serve_all(client, predictive_path_fixture, dda_path_fixture,
+               sets_path_fixture, monkeypatch)
+    single = _sets(client, "AAA", "BBB")
+    resp = client.get(
+        "/pcs-series",
+        params={"dyads": "AAA_BBB", "basic": "true"})
+    assert resp.status_code == 200
+    basic = resp.json()["data"]["series"]["AAA_BBB"][
+        "predictive_sets"]
+    assert set(basic) == set(single)
+    for name, rows in basic.items():
+        full_by_date = {r["as_of"]: r for r in single[name]}
+        assert len(rows) == len(full_by_date)
+        for row in rows:
+            assert "realized_45d" not in row
+            assert "genuine_days_90d" not in row
+            assert "last_seen_days_ago" not in row
+            full = full_by_date[row["as_of"]]
+            assert "realized_45d" in full
+            assert row["exc45"] == full["exc45"]
+            assert row["mu"] == full["mu"]
+
+
 def test_realized_values_served(
     client: TestClient, predictive_path_fixture: Path,
     dda_path_fixture: Path, sets_path_fixture: Path,

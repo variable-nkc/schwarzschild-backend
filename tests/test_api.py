@@ -401,6 +401,69 @@ def test_pcs_series_not_found(client: TestClient) -> None:
     assert resp.json()["error"]["code"] == "dyad_not_found"
 
 
+def test_pcs_series_bulk_matches_single_and_missing(
+        client: TestClient) -> None:
+    """Bulk form (Scan — Interest quick load): one
+    response carrying every requested dyad's series
+    payload — identical to the single form's payload
+    for the same dyad, by construction (the same
+    store calls) and pinned here — plus the codes
+    with no rollup history, the bulk form of the
+    single form's 404."""
+    single = client.get(
+        "/pcs-series", params={"iso1": "USA", "iso2": "IRN"})
+    assert single.status_code == 200
+    resp = client.get(
+        "/pcs-series",
+        params={"dyads": "USA_IRN,USA_XXX"})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert list(data["series"]) == ["USA_IRN"]
+    assert data["series"]["USA_IRN"] == single.json()["data"]
+    assert data["missing"] == ["USA_XXX"]
+
+
+def test_pcs_series_bulk_basic_drops_only_annotations(
+        client: TestClient) -> None:
+    """basic=1 drops exactly the DDA-derived
+    annotations and nothing else: on rows, the
+    projected exc45_support (build_series always
+    carries the key) is None in basic, whatever the
+    full form computed; on predictive rows the
+    realized_45d / support keys are absent in basic.
+    Reducing the full bulk payload that way
+    reproduces the basic one exactly."""
+    full = client.get(
+        "/pcs-series", params={"dyads": "USA_IRN"})
+    basic = client.get(
+        "/pcs-series",
+        params={"dyads": "USA_IRN", "basic": "true"})
+    assert full.status_code == basic.status_code == 200
+    stripped = full.json()["data"]
+    for payload in stripped["series"].values():
+        for row in payload["rows"]:
+            row["exc45_support"] = None
+        for srows in (
+                payload.get("predictive_sets") or {}).values():
+            for srow in srows:
+                srow.pop("realized_45d", None)
+                srow.pop("genuine_days_90d", None)
+                srow.pop("last_seen_days_ago", None)
+    assert basic.json()["data"] == stripped
+
+
+def test_pcs_series_bulk_malformed_and_missing_params(
+        client: TestClient) -> None:
+    resp = client.get(
+        "/pcs-series", params={"dyads": "USAIRN"})
+    assert resp.status_code == 400
+    resp = client.get("/pcs-series")
+    assert resp.status_code == 400
+    resp = client.get(
+        "/pcs-series", params={"iso1": "USA"})
+    assert resp.status_code == 400
+
+
 def test_pcs_series_carries_stored_anomaly_fields(
     client: TestClient,
 ) -> None:
@@ -562,3 +625,4 @@ def test_data_endpoints_without_db_return_503(
     body = resp.json()
     assert body["error"]["code"] == "db_not_configured"
     assert body["provenance"]["build_id"] is None
+

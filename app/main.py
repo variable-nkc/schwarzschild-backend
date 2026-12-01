@@ -28,7 +28,11 @@ Endpoints (all responses carry the provenance envelope; see
   panel series (panel-only fields are not in the rollup). Each row
   carries the stored anomaly series (``anomaly_composite``,
   ``anomaly_composite_raw``, ``anomaly_max3d``) alongside the
-  per-set blocks.
+  per-set blocks. A bulk form (``?dyads=A_B,C_D``, capped at
+  2000) returns every requested dyad's payload in one response
+  (``{series, missing}``), mirroring /dyad-status — the Scan —
+  Interest page's quick load; ``&basic=1`` on the bulk form
+  drops the DDA-derived annotations from those payloads.
 - ``GET /census?as_of=`` — label counts at one as-of (latest
   as-of when omitted). An as-of with no rows returns all-zero
   counts, not an error, mirroring the watchlist. When the
@@ -439,8 +443,25 @@ def create_app() -> FastAPI:
 
     @app.get("/pcs-series", response_model=None)
     def pcs_series(
-        iso1: str = Query(..., min_length=1),
-        iso2: str = Query(..., min_length=1),
+        iso1: str | None = Query(default=None, min_length=1),
+        iso2: str | None = Query(default=None, min_length=1),
+        dyads: str | None = Query(
+            default=None,
+            description="Comma-joined ISO1_ISO2 dyads for the "
+                        "bulk form (Scan — Interest quick "
+                        "load): one response with every "
+                        "requested dyad's series payload "
+                        "plus the codes that have none.",
+        ),
+        basic: bool = Query(
+            default=False,
+            description="Bulk form only: basic payloads — "
+                        "the series without the DDA-derived "
+                        "annotations (exc45_support on rows; "
+                        "support / realized_45d on the "
+                        "predictive rows), the expensive "
+                        "layer the quick load never reads.",
+        ),
         api_version: str | None = Query(
             default=None,
             description="Expected payload contract version.",
@@ -453,6 +474,52 @@ def create_app() -> FastAPI:
         missing = _db_required(provenance, path)
         if missing is not None:
             return missing
+        if dyads:
+            pairs: list[tuple[str, str]] = []
+            for code in dyads.split(","):
+                parts = code.strip().split("_")
+                if len(parts) != 2 or not all(parts):
+                    return _fail(
+                        provenance, warnings, 400, "bad_request",
+                        f"Malformed dyad code in dyads: {code!r} "
+                        "(expected ISO1_ISO2).",
+                    )
+                pairs.append((parts[0], parts[1]))
+            if len(pairs) > 2000:
+                return _fail(
+                    provenance, warnings, 400, "bad_request",
+                    "dyads is capped at 2000 per request.",
+                )
+            series: dict[str, dict] = {}
+            absent: list[str] = []
+            try:
+                for a, b in pairs:
+                    rows = store.fetch_history(
+                        path, a, b, basic=basic)  # type: ignore[arg-type]
+                    if not rows:
+                        absent.append(f"{a}_{b}")
+                        continue
+                    payload = store.build_series(a, b, rows, path)  # type: ignore[arg-type]
+                    predictive_sets = \
+                        store.fetch_predictive_sets(
+                            a, b, basic=basic)
+                    if predictive_sets is not None:
+                        payload["predictive_sets"] = \
+                            predictive_sets
+                    series[f"{a}_{b}"] = payload
+            except sqlite3.Error as exc:
+                return _fail(
+                    provenance, warnings, 503, "db_error",
+                    f"Could not read rollup DB: {exc}",
+                )
+            return _ok(provenance, warnings, {
+                "series": series, "missing": absent})
+        if not iso1 or not iso2:
+            return _fail(
+                provenance, warnings, 400, "bad_request",
+                "Provide iso1 and iso2, or dyads for the "
+                "bulk form.",
+            )
         try:
             rows = store.fetch_history(path, iso1, iso2)  # type: ignore[arg-type]
         except sqlite3.Error as exc:

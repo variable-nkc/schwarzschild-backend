@@ -48,7 +48,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     return out
 
 
-def _attach_predictive(rows: list[dict]) -> list[dict]:
+def _attach_predictive(rows: list[dict],
+                       with_support: bool = True) -> list[dict]:
     """Attach the validated exceedance to rollup row dicts.
 
     Reads ``exc45_max`` / ``exc45_max_set`` from the predictive
@@ -81,19 +82,39 @@ def _attach_predictive(rows: list[dict]) -> list[dict]:
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(dyad_predictive_summary)")}
         has_calm = "exc45_calm_max" in cols
-        sel = ("SELECT exc45_max, exc45_max_set"
+        sel = ("SELECT as_of, exc45_max, exc45_max_set"
                + (", exc45_calm_max" if has_calm else "")
                + " FROM dyad_predictive_summary "
-                 "WHERE iso1 = ? AND iso2 = ? AND as_of = ?")
+                 "WHERE iso1 = ? AND iso2 = ?")
+        # One query per dyad, matched in Python — the
+        # summary's unique index is (iso1, iso2, as_of),
+        # so as_of keys the dyad's hits unambiguously.
+        # (The per-row form this replaces ran one query
+        # per row: ~270 per dyad history, the dominant
+        # cost of /pcs-series before the bulk form.)
+        by_dyad: dict[tuple[str, str], dict] = {}
         for row in rows:
-            hit = conn.execute(
-                sel, (row["iso1"], row["iso2"], row["as_of"]),
-            ).fetchone()
+            key = (row["iso1"], row["iso2"])
+            if key not in by_dyad:
+                by_dyad[key] = {
+                    r["as_of"]: r
+                    for r in conn.execute(sel, key)}
+        for row in rows:
+            hit = by_dyad[(row["iso1"], row["iso2"])].get(
+                row["as_of"])
             row["exc45_max"] = hit["exc45_max"] if hit else None
             row["exc45_max_set"] = hit["exc45_max_set"] if hit else None
             if has_calm:
                 row["exc45_calm_max"] = (
                     hit["exc45_calm_max"] if hit else None)
+    if not with_support:
+        # Basic form (the /pcs-series bulk quick load):
+        # the summary attach above is cheap and stays;
+        # the DDA support annotation is the expensive
+        # layer and is skipped, so rows carry no
+        # exc45_support key — the same "not served"
+        # shape an unconfigured DDA pair produces.
+        return rows
     return _attach_support(rows)
 
 
@@ -311,7 +332,8 @@ def _attach_support(rows: list[dict]) -> list[dict]:
     return rows
 
 
-def fetch_predictive_sets(iso1: str, iso2: str) -> dict | None:
+def fetch_predictive_sets(iso1: str, iso2: str,
+                          basic: bool = False) -> dict | None:
     """Per-set predictive history for one dyad, or None if unserved.
 
     Reads ``dyad_set_predictive`` — the predictive build's per-set
@@ -332,6 +354,8 @@ def fetch_predictive_sets(iso1: str, iso2: str) -> dict | None:
     carry a per-row ``grade`` ('validated' / 'indicative' —
     the row's domain grade, spec section 12.3); the key is
     present only when the served file has the column.
+    ``basic=True`` returns the rows without the support /
+    realized annotations (the bulk quick load's form).
 
     Same optionality contract as ``_attach_predictive``: when
     PREDICTIVE_SQLITE is unset or the file is missing, returns
@@ -373,6 +397,13 @@ def fetch_predictive_sets(iso1: str, iso2: str) -> dict | None:
         if has_grade:
             row["grade"] = r["grade"]
         out.setdefault(r["set"], []).append(row)
+    if basic:
+        # Basic form (the /pcs-series bulk quick load):
+        # the predictive rows themselves, without the
+        # DDA-derived per-row annotations below (support
+        # + realized_45d) — the expensive layer, and
+        # the one the quick-load caller never reads.
+        return out
     # Per-row support (genuine_days_90d / last_seen_days_ago, as in
     # _attach_support), when the DDA pair is configured; the keys
     # are simply absent otherwise, so an unserved sidecar never
@@ -650,15 +681,21 @@ def fetch_watchlist(
             conn, effective, labels, limit))
 
 
-def fetch_history(path: Path, iso1: str, iso2: str) -> list[dict]:
-    """Return all rollup rows for one dyad, oldest as-of first."""
+def fetch_history(path: Path, iso1: str, iso2: str,
+                  basic: bool = False) -> list[dict]:
+    """Return all rollup rows for one dyad, oldest as-of first.
+
+    ``basic`` skips the DDA support annotation (see
+    _attach_predictive); the rollup fields and the
+    predictive-summary attach are unchanged."""
     with _connect(path) as conn:
         rows = conn.execute(
             "SELECT * FROM dyad_status_rollup "
             "WHERE iso1 = ? AND iso2 = ? ORDER BY as_of ASC",
             (iso1, iso2),
         ).fetchall()
-    return _attach_predictive([_row_to_dict(r) for r in rows])
+    return _attach_predictive([_row_to_dict(r) for r in rows],
+                              with_support=not basic)
 
 
 _COOLING_BY_PATH: dict[str, bool] = {}
