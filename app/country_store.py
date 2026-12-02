@@ -308,17 +308,31 @@ def _load_geometry(mirror_conn: sqlite3.Connection) -> list:
 
 def fetch_country_aggregates(
     rollup_conn: sqlite3.Connection,
-    mirror_conn: sqlite3.Connection,
+    geometry_conn: sqlite3.Connection,
     as_of: str | None,
     dyads: set[tuple[str, str]] | None = None,
     view: str = "involvement",
     pill_by_dyad: dict[tuple[str, str], float | None] | None = None,
+    geometry_source: str = "mirror",
+    fallback_geometry_conn: sqlite3.Connection | None = None,
+    fallback_geometry_source: str | None = None,
 ) -> dict:
+    """The aggregates fold (rollup) plus the country
+    polygons (geometry_conn). The geometry source is
+    resolved by config.geometry_db — the slim event
+    store preferred, the mirror as fallback (Dan,
+    2026-12-02); when the primary source supplies no
+    polygons (a country table without bounding boxes,
+    or no such table at all) and a fallback connection
+    is given, the fallback's polygons serve instead.
+    The payload's geometry_source names the store that
+    actually supplied the polygons."""
     effective = _latest_as_of(rollup_conn, as_of)
     if effective is None:
         return {"status": "no_data", "as_of": None, "prior_as_of": None,
-                "countries": [], "geometry": {"type": "FeatureCollection",
-                                              "features": []}}
+                "countries": [], "geometry_source": geometry_source,
+                "geometry": {"type": "FeatureCollection",
+                             "features": []}}
     prior_date = (date.fromisoformat(effective) - timedelta(days=7))
     prior_as_of = _latest_as_of(rollup_conn, prior_date.isoformat())
 
@@ -419,8 +433,19 @@ def fetch_country_aggregates(
                          if slot["pills"] else None),
         })
 
-    features = _load_geometry(mirror_conn)
+    features: list = []
+    served = geometry_source
+    try:
+        features = _load_geometry(geometry_conn)
+    except sqlite3.Error:
+        if fallback_geometry_conn is None:
+            raise
+    if not features and fallback_geometry_conn is not None:
+        alt = _load_geometry(fallback_geometry_conn)
+        if alt:
+            features = alt
+            served = fallback_geometry_source or served
 
     return {"status": "ok", "as_of": effective, "prior_as_of": prior_as_of,
-            "countries": countries,
+            "countries": countries, "geometry_source": served,
             "geometry": {"type": "FeatureCollection", "features": features}}

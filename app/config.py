@@ -164,11 +164,14 @@ def mirror_path() -> Path | None:
     """Return the configured mirror sqlite path, or None.
 
     DEV ONLY: the choropleth endpoint reads country polygons
-    from the mirror's gdelt_codes_country table (bounding_box).
-    The mirror is a third delivery data source (after rollup
-    and DDA sidecar); unset means the choropleth endpoint 503s.
-    The polygons are GDELT's own shapes, so the map join is on
-    GDELT iso codes directly — no ISO-numeric mapping.
+    from a gdelt_codes_country table (bounding_box) — the
+    slim event store's copy preferred, the mirror's as
+    fallback (see geometry_db); the mirror unset on its own
+    no longer 503s the endpoint when a slim store is
+    configured. The mirror is a third delivery data source
+    (after rollup and DDA sidecar). The polygons are
+    GDELT's own shapes, so the map join is on GDELT iso
+    codes directly — no ISO-numeric mapping.
     """
     raw = os.getenv("MIRROR_SQLITE", "").strip()
     return Path(raw) if raw else None
@@ -214,6 +217,41 @@ def dda_db() -> tuple[Path | None, str, bool]:
     if slim is not None:
         return slim, "slim", False
     return None, "sidecar", False
+
+
+def geometry_db() -> tuple[Path | None, str, bool]:
+    """Resolve the database that serves country geometry
+    (Dan, 2026-12-02).
+
+    Returns (path, source, fell_back), on dda_db()'s
+    pattern. The choropleth endpoint's only mirror read
+    is the gdelt_codes_country polygons, and the slim
+    event store carries that table whole — bounding_box
+    in the Postgres array-literal text form
+    country_store parses; the slim build names this
+    read as one of its purposes — so when the slim
+    store (EVENT_DETAIL_SQLITE) is configured and the
+    file exists it serves geometry (source "slim");
+    otherwise the mirror (MIRROR_SQLITE, source
+    "mirror"), with fell_back True when a slim store
+    was configured but its file was not found. A
+    configured-but-missing slim path is returned as-is
+    when no mirror is configured, so callers' existence
+    checks report it as not found; (None, ...) only
+    when no geometry database is configured at all.
+    Content-level fallback (a slim store whose country
+    table supplies no polygons) is the caller's, in
+    country_store.fetch_country_aggregates.
+    """
+    slim = event_detail_path()
+    if slim is not None and slim.exists():
+        return slim, "slim", False
+    mirror = mirror_path()
+    if mirror is not None:
+        return mirror, "mirror", slim is not None
+    if slim is not None:
+        return slim, "slim", False
+    return None, "mirror", False
 
 
 def event_detail_max_events() -> int:

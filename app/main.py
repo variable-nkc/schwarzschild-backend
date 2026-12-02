@@ -236,6 +236,26 @@ def _dda_served_note(source: str, fell_back: bool) -> str:
     return ""
 
 
+def _geometry_served_note(source: str, fell_back: bool) -> str:
+    """The provenance clause naming what served country
+    geometry. Appended to the dev endpoint's DEV ONLY
+    message; empty for a plain mirror serve, so that
+    message stays exactly as it was before the slim-store
+    geometry source (Dan, 2026-12-02). fell_back covers
+    both resolution fallback (the slim file was not
+    found) and content fallback (the slim store supplied
+    no polygons) — the wording is true of either."""
+    if source == "slim":
+        return " Country geometry served from the slim event store."
+    if fell_back:
+        return (
+            " Country geometry served from the poc_base"
+            " mirror (the configured slim event store did"
+            " not supply the geometry — mirror fallback)."
+        )
+    return ""
+
+
 def _ok(
     provenance: Provenance, warnings: list[VersionWarning], data: object
 ) -> dict:
@@ -827,9 +847,15 @@ def create_app() -> FastAPI:
         # polygons for the Context choropleth (Dan, 2026-11-03:
         # week-over-week volume change, log10 volume, p75
         # temperature, sufficient-only modal label,
-        # share_flagged). Needs the rollup AND the mirror
-        # (polygons); either unset means 503, same discipline
+        # share_flagged). Needs the rollup AND a geometry
+        # source; either unset means 503, same discipline
         # as the other dev endpoints. Same version gate.
+        # The geometry source resolves through
+        # config.geometry_db (Dan, 2026-12-02): the slim
+        # event store preferred — it carries
+        # gdelt_codes_country whole — the poc_base mirror
+        # as fallback, including when a slim store's
+        # country table supplies no polygons.
         # Scoped mode (Scan context map, 2026-11-13): `dyads`
         # restricts the fold to the given dyads in BOTH slices
         # and `view` picks the fed slot(s); rows also carry
@@ -838,12 +864,14 @@ def create_app() -> FastAPI:
         from . import country_store
 
         rollup = config.rollup_path()
-        mirror = config.mirror_path()
-        if rollup is None or mirror is None:
+        geometry, geo_source, geo_fell_back = \
+            config.geometry_db()
+        if rollup is None or geometry is None:
             missing = [
                 n
                 for n, p in (("ROLLUP_SQLITE", rollup),
-                             ("MIRROR_SQLITE", mirror))
+                             ("EVENT_DETAIL_SQLITE or "
+                              "MIRROR_SQLITE", geometry))
                 if p is None
             ]
             provenance = Provenance(
@@ -886,33 +914,62 @@ def create_app() -> FastAPI:
                         "(expected ISO1_ISO2).",
                     )
                 dyad_set.add((parts[0], parts[1]))
-        if not rollup.exists() or not mirror.exists():
+        if not rollup.exists() or not geometry.exists():
             return _fail(
                 provenance, warnings, 503, "db_missing",
-                "Configured rollup or mirror file not found.",
+                "Configured rollup or geometry-store file "
+                "not found.",
             )
         try:
             rconn = country_store.connect(rollup)
             try:
-                mconn = country_store.connect(mirror)
+                gconn = country_store.connect(geometry)
                 try:
-                    effective = country_store._latest_as_of(
-                        rconn, as_of)
-                    pill_by_dyad = (
-                        _load_pill_by_dyad(effective)
-                        if effective is not None else None)
-                    data = country_store.fetch_country_aggregates(
-                        rconn, mconn, as_of, dyads=dyad_set,
-                        view=view, pill_by_dyad=pill_by_dyad)
+                    # Content-level fallback: a slim
+                    # store whose country table supplies
+                    # no polygons defers to the mirror
+                    # when one is configured.
+                    fb_conn = None
+                    fb_source = None
+                    if geo_source == "slim":
+                        mirror = config.mirror_path()
+                        if mirror is not None \
+                                and mirror != geometry \
+                                and mirror.exists():
+                            fb_conn = country_store.connect(
+                                mirror)
+                            fb_source = "mirror"
+                    try:
+                        effective = country_store._latest_as_of(
+                            rconn, as_of)
+                        pill_by_dyad = (
+                            _load_pill_by_dyad(effective)
+                            if effective is not None else None)
+                        data = country_store.fetch_country_aggregates(
+                            rconn, gconn, as_of, dyads=dyad_set,
+                            view=view, pill_by_dyad=pill_by_dyad,
+                            geometry_source=geo_source,
+                            fallback_geometry_conn=fb_conn,
+                            fallback_geometry_source=fb_source)
+                    finally:
+                        if fb_conn is not None:
+                            fb_conn.close()
                 finally:
-                    mconn.close()
+                    gconn.close()
             finally:
                 rconn.close()
         except (sqlite3.Error, OSError, ValueError) as exc:
             return _fail(
                 provenance, warnings, 503, "db_error",
-                f"Could not read rollup or mirror: {exc}",
+                f"Could not read rollup or geometry store: {exc}",
             )
+        served = data.get("geometry_source", geo_source)
+        provenance = Provenance(
+            source="dev",
+            message="DEV ONLY — not part of the v1 contract."
+            + _geometry_served_note(
+                served, geo_fell_back or served != geo_source),
+        )
         return _ok(provenance, warnings, data)
 
     @app.get("/dev/event-detail", response_model=None)

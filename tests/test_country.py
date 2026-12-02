@@ -86,6 +86,10 @@ def country_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     monkeypatch.setenv("ROLLUP_SQLITE", str(rollup))
     monkeypatch.setenv("MIRROR_SQLITE", str(mirror))
+    # Hermetic geometry resolution (2026-12-02): a developer
+    # .env may configure a slim store, which geometry_db()
+    # would otherwise prefer over the fixture mirror.
+    monkeypatch.delenv("EVENT_DETAIL_SQLITE", raising=False)
     monkeypatch.setenv("API_VERSION_MODE", "strict")
     return TestClient(create_app())
 
@@ -180,6 +184,169 @@ def test_country_aggregates_missing_mirror_503(
     r = country_env.get("/dev/country-aggregates",
                         params={"as_of": "2026-09-30"})
     assert r.status_code == 503
+
+
+def _slim_file(tmp_path: Path, rows) -> Path:
+    """A slim event store carrying only gdelt_codes_country
+    (the geometry table is all this endpoint reads from it).
+    rows are (iso_code, full_name, bounding_box-or-None)."""
+    slim = tmp_path / "event_details.sqlite"
+    con = sqlite3.connect(slim)
+    con.execute(
+        "CREATE TABLE gdelt_codes_country (iso_code TEXT,"
+        " full_name TEXT, polygon_type TEXT, bounding_box TEXT)")
+    for iso, name, box in rows:
+        con.execute(
+            "INSERT INTO gdelt_codes_country VALUES (?, ?,"
+            " 'MultiPolygon', ?)", (iso, name, box))
+    con.commit()
+    con.close()
+    return slim
+
+
+def test_country_aggregates_geometry_from_slim(
+        country_env: TestClient, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Dan, 2026-12-02: with MIRROR_SQLITE unset entirely,
+    # the slim store's codes_country serves the geometry —
+    # his backend .env never carried the mirror variable,
+    # which 503'd the endpoint (and silently emptied every
+    # choropleth) while everything else worked.
+    from app import country_store
+    country_store._GEOMETRY_CACHE.clear()
+    slim = _slim_file(tmp_path, [
+        ("USA", "United States (slim)", BOX),
+        ("CAN", "Canada (slim)", BOX)])
+    monkeypatch.delenv("MIRROR_SQLITE")
+    monkeypatch.setenv("EVENT_DETAIL_SQLITE", str(slim))
+    r = country_env.get("/dev/country-aggregates",
+                        params={"as_of": "2026-09-30"})
+    assert r.status_code == 200
+    body = r.json()
+    data = body["data"]
+    assert data["geometry_source"] == "slim"
+    assert "Country geometry served from the slim event " \
+        "store." in body["provenance"]["message"]
+    ids = {f["id"]: f["properties"]["name"]
+           for f in data["geometry"]["features"]}
+    assert ids == {"USA": "United States (slim)",
+                   "CAN": "Canada (slim)"}
+    # The aggregates fold is untouched by the geometry
+    # source: it still reads the rollup.
+    assert _by_country(data)["USA"]["vol_now"] == \
+        pytest.approx(150)
+    country_store._GEOMETRY_CACHE.clear()
+
+
+def test_country_aggregates_geometry_slim_boxless_fallback(
+        country_env: TestClient, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # A slim store whose country table carries no bounding
+    # boxes (a boxless Postgres seed at slim-build time)
+    # supplies no polygons: the mirror's serve instead,
+    # and both the payload and the provenance say so.
+    from app import country_store
+    country_store._GEOMETRY_CACHE.clear()
+    slim = _slim_file(tmp_path, [
+        ("USA", "United States", None),
+        ("CAN", "Canada", None),
+        ("MEX", "Mexico", None)])
+    monkeypatch.setenv("EVENT_DETAIL_SQLITE", str(slim))
+    r = country_env.get("/dev/country-aggregates",
+                        params={"as_of": "2026-09-30"})
+    assert r.status_code == 200
+    body = r.json()
+    data = body["data"]
+    assert data["geometry_source"] == "mirror"
+    assert "mirror fallback" in body["provenance"]["message"]
+    ids = {f["id"]: f["properties"]["name"]
+           for f in data["geometry"]["features"]}
+    assert ids["USA"] == "United States"
+    country_store._GEOMETRY_CACHE.clear()
+
+
+def test_country_aggregates_geometry_slim_missing_fallback(
+        country_env: TestClient, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # EVENT_DETAIL_SQLITE configured but its file missing:
+    # resolution itself falls back to the mirror.
+    monkeypatch.setenv("EVENT_DETAIL_SQLITE",
+                       str(tmp_path / "nope.sqlite"))
+    r = country_env.get("/dev/country-aggregates",
+                        params={"as_of": "2026-09-30"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["data"]["geometry_source"] == "mirror"
+    assert "mirror fallback" in body["provenance"]["message"]
+
+
+def test_country_aggregates_no_geometry_config_503(
+        country_env: TestClient,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MIRROR_SQLITE")
+    monkeypatch.delenv("EVENT_DETAIL_SQLITE", raising=False)
+    r = country_env.get("/dev/country-aggregates",
+                        params={"as_of": "2026-09-30"})
+    assert r.status_code == 503
+    assert "EVENT_DETAIL_SQLITE or MIRROR_SQLITE" in \
+        r.json()["error"]["message"]
+
+
+def test_fetch_country_aggregates_geometry_fallback(
+        tmp_path: Path) -> None:
+    # Store level: a primary geometry store without the
+    # codes table at all defers to the fallback connection;
+    # with no fallback the read error propagates (the
+    # handler turns it into the db_error 503, as before).
+    from app import country_store
+
+    rollup = tmp_path / "rollup.sqlite"
+    con = sqlite3.connect(rollup)
+    con.execute(
+        "CREATE TABLE dyad_status_rollup (iso1 TEXT, iso2 TEXT,"
+        " as_of TEXT, v_7d REAL, temperature REAL, label TEXT)")
+    for row in CURRENT:
+        con.execute(
+            "INSERT INTO dyad_status_rollup VALUES (?, ?,"
+            " '2026-09-30', ?, ?, ?)", row)
+    con.commit()
+    con.close()
+    bare = tmp_path / "bare.sqlite"
+    con = sqlite3.connect(bare)
+    con.execute("CREATE TABLE something_else (x INTEGER)")
+    con.commit()
+    con.close()
+    mirror = tmp_path / "mirror.sqlite"
+    con = sqlite3.connect(mirror)
+    con.execute(
+        "CREATE TABLE gdelt_codes_country (iso_code TEXT,"
+        " full_name TEXT, polygon_type TEXT, bounding_box TEXT)")
+    con.execute(
+        "INSERT INTO gdelt_codes_country VALUES ('USA',"
+        " 'United States', 'MultiPolygon', ?)", (BOX,))
+    con.commit()
+    con.close()
+
+    rconn = country_store.connect(rollup)
+    pconn = country_store.connect(bare)
+    fconn = country_store.connect(mirror)
+    try:
+        data = country_store.fetch_country_aggregates(
+            rconn, pconn, "2026-09-30", geometry_source="slim",
+            fallback_geometry_conn=fconn,
+            fallback_geometry_source="mirror")
+        assert data["geometry_source"] == "mirror"
+        assert [f["id"] for f in data["geometry"]["features"]] \
+            == ["USA"]
+        with pytest.raises(sqlite3.Error):
+            country_store.fetch_country_aggregates(
+                rconn, pconn, "2026-09-30",
+                geometry_source="slim")
+    finally:
+        rconn.close()
+        pconn.close()
+        fconn.close()
+        country_store._GEOMETRY_CACHE.clear()
 
 
 def test_country_aggregates_n_flagged(
