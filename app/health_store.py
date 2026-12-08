@@ -123,6 +123,8 @@ is ever used, since a stale baseline masks real drops.
 from __future__ import annotations
 
 import sqlite3
+
+from . import db
 from datetime import date, timedelta
 
 BASELINE_DAYS = 28
@@ -141,10 +143,10 @@ ATYPICAL_FLOOR_COUNT = 10.0
 LABELS_4 = ("hot", "drifting", "atypical", "steady")
 
 
-def connect(path) -> sqlite3.Connection:
-    con = sqlite3.connect(path)
-    con.row_factory = sqlite3.Row
-    return con
+def connect(path) -> db.Connection:
+    """Read-only connection via app.db (engine follows the path's
+    suffix). Was a plain sqlite3.connect; every caller reads."""
+    return db.connect(path)
 
 
 def _parse_requested(as_of: str | None) -> date | None:

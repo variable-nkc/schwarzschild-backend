@@ -161,6 +161,7 @@ import statistics
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import db
 from .config import SETS
 
 #: Exact provenance message on every /lc/ envelope.
@@ -212,11 +213,10 @@ DISTANCE_WELL = 3.0
 DISTANCE_ABOVE = 1.0
 
 
-def connect(path: Path) -> sqlite3.Connection:
-    """Fresh read-only connection (same discipline as store.py)."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+def connect(path: Path) -> db.Connection:
+    """Fresh read-only connection (same discipline as store.py;
+    engine follows the path's suffix via app.db)."""
+    return db.connect(path)
 
 
 def _parse_insufficient(raw: object) -> list[str]:

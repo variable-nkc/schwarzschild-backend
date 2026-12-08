@@ -50,6 +50,8 @@ import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import db
+
 ACTION_SETS = (
     "escalatory",
     "instability",
@@ -70,11 +72,10 @@ JOINT_PHASES = ("p1", "p2", "p3", "p4", "p5")
 JOINT_DELTA = 5e-3
 
 
-def connect(path: Path) -> sqlite3.Connection:
-    """Fresh read-only connection (same discipline as store.py)."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+def connect(path: Path) -> db.Connection:
+    """Fresh read-only connection (same discipline as store.py;
+    engine follows the path's suffix via app.db)."""
+    return db.connect(path)
 
 
 def fetch_sidecar_meta(conn: sqlite3.Connection) -> dict:

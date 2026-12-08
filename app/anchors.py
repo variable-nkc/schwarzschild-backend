@@ -80,7 +80,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import dev_dda_store, poc_pipeline
+from . import db, dev_dda_store, poc_pipeline
 
 ZERO_REPL = 5e-3
 SUFF_MIN_ASOFS = 10
@@ -158,7 +158,7 @@ def _population(dda_path: Path, rollup_path: Path,
     if as_of is not None:
         suff_clauses.append("as_of <= ?")
         suff_params.append(as_of)
-    rcon = sqlite3.connect(f"file:{rollup_path}?mode=ro", uri=True)
+    rcon = db.connect(rollup_path)
     try:
         suff = {
             f"{r[0]}_{r[1]}"
@@ -173,7 +173,7 @@ def _population(dda_path: Path, rollup_path: Path,
 
     dda_where, dda_params = _window_where("obs_date", start,
                                           as_of)
-    dcon = sqlite3.connect(f"file:{dda_path}?mode=ro", uri=True)
+    dcon = db.connect(dda_path)
     try:
         first, last = dcon.execute(
             "SELECT MIN(obs_date), MAX(obs_date) FROM dda"
@@ -271,7 +271,7 @@ def _own_days(dda_path: Path, iso1: str, iso2: str,
         sql += " AND obs_date <= ?"
         params.append(as_of)
     sql += " ORDER BY obs_date"
-    dcon = sqlite3.connect(f"file:{dda_path}?mode=ro", uri=True)
+    dcon = db.connect(dda_path)
     try:
         rows = dcon.execute(sql, params).fetchall()
     finally:

@@ -93,6 +93,8 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+
+from . import db
 from datetime import date, timedelta
 
 FLAG_LABELS = ("hot", "drifting", "atypical")
@@ -111,10 +113,10 @@ _SLICE_SQL = (
 )
 
 
-def connect(path) -> sqlite3.Connection:
-    con = sqlite3.connect(path)
-    con.row_factory = sqlite3.Row
-    return con
+def connect(path) -> db.Connection:
+    """Read-only connection via app.db (engine follows the path's
+    suffix). Was a plain sqlite3.connect; every caller reads."""
+    return db.connect(path)
 
 
 def _latest_as_of(con: sqlite3.Connection,

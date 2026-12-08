@@ -70,7 +70,7 @@ from pathlib import Path
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from . import config, store
+from . import config, db, store
 from .config import API_VERSION, LABEL_PRIORITY
 from .models import ApiResponse, Provenance, VersionWarning
 from .versioning import check_version
@@ -90,16 +90,19 @@ def _provenance() -> tuple[Provenance, object]:
             Provenance(
                 source=None,
                 message="No rollup DB configured: "
-                "set ROLLUP_SQLITE to a rollup_poc_base.sqlite path.",
+                "set ROLLUP_SQLITE to a rollup_poc_base.sqlite path "
+                "(or ROLLUP_DUCKDB to a converted .duckdb).",
             ),
             None,
         )
+    src = "rollup_duckdb" if path.suffix == ".duckdb" \
+        else "rollup_sqlite"
     if not path.exists():
         return (
             Provenance(
-                source="rollup_sqlite",
-                message="Rollup DB configured via ROLLUP_SQLITE "
-                "but the file was not found.",
+                source=src,
+                message=f"Rollup DB configured via "
+                f"{config.rollup_var()} but the file was not found.",
             ),
             None,
         )
@@ -108,7 +111,7 @@ def _provenance() -> tuple[Provenance, object]:
     except sqlite3.Error as exc:
         return (
             Provenance(
-                source="rollup_sqlite",
+                source=src,
                 message=f"Could not read rollup DB provenance: {exc}",
             ),
             None,
@@ -116,7 +119,7 @@ def _provenance() -> tuple[Provenance, object]:
     if prov is None:
         return (
             Provenance(
-                source="rollup_sqlite",
+                source=src,
                 message="Rollup DB contains no dyad_status_rollup rows.",
             ),
             path,
@@ -127,7 +130,7 @@ def _provenance() -> tuple[Provenance, object]:
             build_id=build_id,
             vintage=vintage,
             computed_at=computed_at,
-            source="rollup_sqlite",
+            source=src,
         ),
         path,
     )
@@ -303,7 +306,7 @@ def _load_pill_by_dyad(as_of: str) -> dict | None:
     if pp is None or not pp.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{pp}?mode=ro", uri=True)
+        conn = db.connect(pp)
         try:
             cols = {r[1] for r in conn.execute(
                 "PRAGMA table_info(dyad_predictive_summary)")}
@@ -869,7 +872,7 @@ def create_app() -> FastAPI:
         if rollup is None or geometry is None:
             missing = [
                 n
-                for n, p in (("ROLLUP_SQLITE", rollup),
+                for n, p in (("ROLLUP_SQLITE or ROLLUP_DUCKDB", rollup),
                              ("EVENT_DETAIL_SQLITE or "
                               "MIRROR_SQLITE", geometry))
                 if p is None
@@ -1194,7 +1197,7 @@ def create_app() -> FastAPI:
         if rollup is None or dda is None or mirror is None:
             missing = [
                 n
-                for n, p in (("ROLLUP_SQLITE", rollup),
+                for n, p in (("ROLLUP_SQLITE or ROLLUP_DUCKDB", rollup),
                              ("DDA_SQLITE", dda),
                              ("MIRROR_SQLITE", mirror))
                 if p is None

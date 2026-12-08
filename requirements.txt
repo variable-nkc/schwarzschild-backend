@@ -2,8 +2,11 @@
 # Runtime only — test tooling lives in requirements-dev.txt.
 # Audited 2026-11-20 against the imports actually present in
 # app/: fastapi, pydantic, dotenv, numpy. No pandas: v1 serves
-# the rollup SQLite database only, via sqlite3.
+# the rollup database via sqlite3, or — when ROLLUP_DUCKDB /
+# PREDICTIVE_DUCKDB are configured — via duckdb (app/db.py;
+# duckdb is imported lazily, only for .duckdb stores).
 fastapi>=0.115
+duckdb==2.0.1
 # uvicorn is never imported; it is the ASGI server the app runs
 # under (`uvicorn app.main:app`), so it belongs here.
 uvicorn>=0.30

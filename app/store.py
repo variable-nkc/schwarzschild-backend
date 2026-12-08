@@ -15,6 +15,7 @@ import datetime
 import sqlite3
 from pathlib import Path
 
+from . import db
 from .config import (
     BOOLEAN_COLUMNS,
     LABEL_PRIORITY,
@@ -27,10 +28,10 @@ from .config import (
 from .dev_dda_store import load_sets as _load_action_sets
 
 
-def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _connect(path: Path) -> db.Connection:
+    """Read-only connection via app.db (engine follows the path's
+    suffix: .duckdb -> DuckDB, otherwise SQLite)."""
+    return db.connect(path)
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict:

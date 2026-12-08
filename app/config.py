@@ -17,6 +17,13 @@ ROLLUP_SQLITE
     silently serve the wrong database (or none) everywhere else.
     The README shows a placeholder path as an example only.
 
+ROLLUP_DUCKDB
+    Optional: full path to a DuckDB conversion of the rollup
+    store (built by the data-platform repo's
+    ``tools/convert_to_duckdb.py``). When set it wins over
+    ROLLUP_SQLITE and the rollup is served by DuckDB (see
+    ``app/db.py``); when unset, SQLite serves exactly as before.
+
 PREDICTIVE_SQLITE
     Full path to a ``rollup_predictive.sqlite`` file (the set-share
     predictive build; tables ``dyad_set_predictive`` and
@@ -28,6 +35,11 @@ PREDICTIVE_SQLITE
     per as-of for the validated sets) as ``predictive_sets``.
     When unset or missing, rows are served exactly as before,
     with no ``exc45_max`` key and no ``predictive_sets`` key.
+
+PREDICTIVE_DUCKDB
+    Optional: full path to a DuckDB conversion of the predictive
+    store. When set it wins over PREDICTIVE_SQLITE and the
+    predictive store is served by DuckDB (see ``app/db.py``).
 
 API_VERSION_MODE
     ``strict`` (default) or ``warn``. See ``app/versioning.py``.
@@ -94,10 +106,33 @@ LABEL_PRIORITY = (
 )
 
 
+def rollup_var() -> str | None:
+    """Name of the env var that configured the rollup, or None."""
+    if os.getenv("ROLLUP_DUCKDB", "").strip():
+        return "ROLLUP_DUCKDB"
+    if os.getenv("ROLLUP_SQLITE", "").strip():
+        return "ROLLUP_SQLITE"
+    return None
+
+
 def rollup_path() -> Path | None:
-    """Return the configured rollup path, or None when unset."""
-    raw = os.getenv("ROLLUP_SQLITE", "").strip()
+    """Return the configured rollup path, or None when unset.
+
+    ROLLUP_DUCKDB wins over ROLLUP_SQLITE when both are set; the
+    engine follows the file suffix (see ``app/db.py``).
+    """
+    raw = os.getenv("ROLLUP_DUCKDB", "").strip() or \
+        os.getenv("ROLLUP_SQLITE", "").strip()
     return Path(raw) if raw else None
+
+
+def predictive_var() -> str | None:
+    """Name of the env var that configured the predictive DB."""
+    if os.getenv("PREDICTIVE_DUCKDB", "").strip():
+        return "PREDICTIVE_DUCKDB"
+    if os.getenv("PREDICTIVE_SQLITE", "").strip():
+        return "PREDICTIVE_SQLITE"
+    return None
 
 
 def predictive_path() -> Path | None:
@@ -107,9 +142,11 @@ def predictive_path() -> Path | None:
     (``dyad_predictive_summary`` carries the validated two-set
     exceedance, ``exc45_max`` / ``exc45_max_set``). Unlike the
     rollup it is optional: unset means the exceedance fields are
-    simply not attached (see ``app/store.py``).
+    simply not attached (see ``app/store.py``). PREDICTIVE_DUCKDB
+    wins over PREDICTIVE_SQLITE when both are set.
     """
-    raw = os.getenv("PREDICTIVE_SQLITE", "").strip()
+    raw = os.getenv("PREDICTIVE_DUCKDB", "").strip() or \
+        os.getenv("PREDICTIVE_SQLITE", "").strip()
     return Path(raw) if raw else None
 
 

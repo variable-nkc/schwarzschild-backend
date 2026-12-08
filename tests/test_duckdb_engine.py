@@ -1,0 +1,308 @@
+"""DuckDB engine tests: the .duckdb serving path must be
+payload-identical to SQLite.
+
+Two layers:
+
+* Unit tests for ``app.db`` — the wrapper's row surface, the
+  PRAGMA table_info shape the stores rely on, and error
+  translation to ``sqlite3.Error``.
+* An A/B test: one fixture pair (rollup + predictive) is built
+  in SQLite, converted to DuckDB twins, and a battery of
+  endpoints is served under both engines; the JSON payloads
+  must match exactly (modulo the provenance source label,
+  which names the engine by design).
+
+The converter below is a small test-only twin of the
+data-platform repo's ``tools/convert_to_duckdb.py`` — same type
+mapping (TEXT->VARCHAR, REAL->DOUBLE, INTEGER->BIGINT), no
+verification machinery.
+"""
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import config, db
+from app.main import create_app
+
+duckdb = pytest.importorskip("duckdb")
+
+SETS = (
+    "escalatory",
+    "stability",
+    "instability",
+    "deescalatory",
+    "critical_incidents",
+)
+
+COLUMNS = [
+    "iso1", "iso2", "as_of", "temperature", "label",
+    "flag_insufficient", "flag_drifting", "flag_hot",
+    "flag_atypical", "v_7d", "v_28d", "days_present_7",
+    "max_exc45", "max_exc45_set", "anomaly_composite",
+    "anomaly_composite_raw", "anomaly_max3d", "gap_flag",
+    "insufficient_sets", "low_volume", "config_profile",
+    "vintage", "computed_at", "build_id", "fingerprint",
+]
+for _set in SETS:
+    COLUMNS += [
+        f"share_r7_{_set}", f"dir_r7_{_set}", f"std_r7_{_set}",
+        f"above_bar_{_set}", f"dir_r28_{_set}", f"std_r28_{_set}",
+    ]
+
+REAL_COLUMNS = {
+    "temperature", "v_7d", "v_28d", "days_present_7", "max_exc45",
+    "anomaly_composite", "anomaly_composite_raw", "anomaly_max3d",
+} | {
+    f"{p}_{s}" for s in SETS for p in ("share_r7", "std_r7", "std_r28")
+}
+INT_COLUMNS = {
+    "flag_insufficient", "flag_drifting", "flag_hot",
+    "flag_atypical", "gap_flag", "low_volume", "vintage",
+} | {f"above_bar_{s}" for s in SETS}
+
+
+def _col_type(name: str) -> str:
+    if name in REAL_COLUMNS:
+        return "REAL"
+    if name in INT_COLUMNS:
+        return "INTEGER"
+    return "TEXT"
+
+
+def _row(iso1, iso2, as_of, label, temperature, flags):
+    row = {c: None for c in COLUMNS}
+    row.update({
+        "iso1": iso1, "iso2": iso2, "as_of": as_of,
+        "temperature": temperature, "label": label,
+        "max_exc45": 0.8, "max_exc45_set": "critical_incidents",
+        "anomaly_composite": 1.5, "anomaly_composite_raw": 1.2,
+        "anomaly_max3d": 2.0,
+        "flag_insufficient": 1 if "insufficient" in flags else 0,
+        "flag_drifting": 1 if "drifting" in flags else 0,
+        "flag_hot": 1 if "hot" in flags else 0,
+        "flag_atypical": 1 if "atypical" in flags else 0,
+        "v_7d": 500.0, "v_28d": 2000.0, "days_present_7": 7.0,
+        "gap_flag": 0, "insufficient_sets": "", "low_volume": 0,
+        "config_profile": "default", "vintage": 366,
+        "computed_at": "2026-10-26T20:50:40+00:00",
+        "build_id": "f5b7de9", "fingerprint": "test-fingerprint",
+    })
+    for name in SETS:
+        row[f"share_r7_{name}"] = 0.1
+        row[f"dir_r7_{name}"] = "steady"
+        row[f"std_r7_{name}"] = 0.5
+        row[f"above_bar_{name}"] = 0
+        row[f"dir_r28_{name}"] = "steady"
+        row[f"std_r28_{name}"] = 0.5
+    row["dir_r7_escalatory"] = "up"
+    row["share_r7_escalatory"] = 0.3
+    row["std_r7_escalatory"] = 2.5
+    return row
+
+
+def _build_rollup(path: Path) -> Path:
+    conn = sqlite3.connect(path)
+    cols_sql = ", ".join(f'"{c}" {_col_type(c)}' for c in COLUMNS)
+    conn.execute(f"CREATE TABLE dyad_status_rollup ({cols_sql})")
+    rows = [
+        _row("USA", "GBR", "2026-09-30", "steady", 0.1, ()),
+        _row("USA", "FRA", "2026-09-30", "atypical", 0.2, ("atypical",)),
+        _row("USA", "CAN", "2026-09-30", "drifting", 0.3, ("drifting",)),
+        _row("USA", "IRN", "2026-09-30", "hot", 0.6, ("hot",)),
+        _row("USA", "MEX", "2026-09-30", "insufficient", 0.0,
+             ("insufficient",)),
+        _row("USA", "IRN", "2026-09-29", "drifting", 0.4, ("drifting",)),
+        _row("USA", "IRN", "2026-09-28", "steady", 0.35, ()),
+    ]
+    ph = ", ".join("?" * len(COLUMNS))
+    for row in rows:
+        conn.execute(
+            f"INSERT INTO dyad_status_rollup ({', '.join(COLUMNS)}) "
+            f"VALUES ({ph})", [row[c] for c in COLUMNS])
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _build_predictive(path: Path) -> Path:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE dyad_predictive_summary "
+        "(iso1 TEXT, iso2 TEXT, as_of TEXT, exc45_max REAL, "
+        "exc45_max_set TEXT)")
+    conn.execute(
+        'CREATE TABLE dyad_set_predictive '
+        '(iso1 TEXT, iso2 TEXT, as_of TEXT, "set" TEXT, mu REAL, '
+        "phi_current REAL, phi_adopted REAL, k REAL, bar REAL, "
+        "exc45 REAL, vintage INTEGER, validated INTEGER)")
+    for as_of in ("2026-09-28", "2026-09-29", "2026-09-30"):
+        conn.execute(
+            "INSERT INTO dyad_predictive_summary VALUES "
+            "('USA', 'IRN', ?, 0.9984, 'escalatory')", (as_of,))
+        for set_name, mu in (("escalatory", 0.5595),
+                             ("instability", 0.2642)):
+            conn.execute(
+                "INSERT INTO dyad_set_predictive VALUES "
+                "('USA', 'IRN', ?, ?, ?, 12.956, 12.956, 5.1245, "
+                "0.1868, 0.9984, 380, 1)", (as_of, set_name, mu))
+    conn.commit()
+    conn.close()
+    return path
+
+
+_TYPE_MAP = {"REAL": "DOUBLE", "INTEGER": "BIGINT", "TEXT": "VARCHAR",
+             "": "VARCHAR"}
+
+
+def _to_duckdb(src: Path, dst: Path) -> Path:
+    """Convert a SQLite fixture to its DuckDB twin (test-only)."""
+    sq = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+    dk = duckdb.connect(str(dst))
+    tables = [r[0] for r in sq.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name NOT LIKE 'sqlite_%'")]
+    for table in tables:
+        info = sq.execute(f"PRAGMA table_info({table})").fetchall()
+        cols = ", ".join(
+            f'"{r[1]}" {_TYPE_MAP.get((r[2] or "").upper(), "VARCHAR")}'
+            for r in info)
+        dk.execute(f'CREATE TABLE "{table}" ({cols})')
+        rows = sq.execute(f'SELECT * FROM "{table}"').fetchall()
+        if rows:
+            ph = ", ".join("?" * len(info))
+            dk.executemany(f'INSERT INTO "{table}" VALUES ({ph})', rows)
+    dk.close()
+    sq.close()
+    return dst
+
+
+@pytest.fixture()
+def stores(tmp_path: Path):
+    rollup_sq = _build_rollup(tmp_path / "rollup_poc_base.sqlite")
+    pred_sq = _build_predictive(tmp_path / "rollup_predictive.sqlite")
+    rollup_dk = _to_duckdb(rollup_sq, tmp_path / "rollup_poc_base.duckdb")
+    pred_dk = _to_duckdb(pred_sq, tmp_path / "rollup_predictive.duckdb")
+    return (rollup_sq, pred_sq), (rollup_dk, pred_dk)
+
+
+# ---------------- app.db unit tests ----------------
+
+def test_engine_for_suffix() -> None:
+    assert db.engine_for(Path("x.duckdb")) == "duckdb"
+    assert db.engine_for(Path("x.sqlite")) == "sqlite"
+    assert db.engine_for("no_suffix") == "sqlite"
+
+
+def test_duckdb_row_surface(stores) -> None:
+    (_sq, _psq), (rollup_dk, _pdk) = stores
+    with db.connect(rollup_dk) as conn:
+        row = conn.execute(
+            "SELECT iso1, temperature FROM dyad_status_rollup "
+            "WHERE iso2 = ? AND as_of = ?",
+            ("IRN", "2026-09-30")).fetchone()
+        assert row["iso1"] == "USA"
+        assert row[1] == 0.6
+        assert dict(row) == {"iso1": "USA", "temperature": 0.6}
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(dyad_status_rollup)")}
+        assert {"iso1", "temperature", "label"} <= cols
+        rows = conn.execute(
+            "SELECT as_of FROM dyad_status_rollup "
+            "WHERE iso1 = 'USA' AND iso2 = 'IRN' ORDER BY as_of"
+        ).fetchall()
+        assert [r[0] for r in rows] == [
+            "2026-09-28", "2026-09-29", "2026-09-30"]
+        # Direct cursor iteration, as anchors.py uses it.
+        seen = [r[0] for r in conn.execute(
+            "SELECT DISTINCT label FROM dyad_status_rollup")]
+        assert "hot" in seen
+
+
+def test_duckdb_error_translates_to_sqlite_error(stores) -> None:
+    (_sq, _psq), (rollup_dk, _pdk) = stores
+    with db.connect(rollup_dk) as conn:
+        with pytest.raises(sqlite3.Error):
+            conn.execute("SELECT * FROM no_such_table").fetchall()
+
+
+def test_config_duckdb_vars_win(monkeypatch: pytest.MonkeyPatch,
+                                 tmp_path: Path) -> None:
+    monkeypatch.setenv("ROLLUP_SQLITE", str(tmp_path / "r.sqlite"))
+    monkeypatch.setenv("PREDICTIVE_SQLITE", str(tmp_path / "p.sqlite"))
+    assert config.rollup_path() == tmp_path / "r.sqlite"
+    assert config.rollup_var() == "ROLLUP_SQLITE"
+    monkeypatch.setenv("ROLLUP_DUCKDB", str(tmp_path / "r.duckdb"))
+    monkeypatch.setenv("PREDICTIVE_DUCKDB", str(tmp_path / "p.duckdb"))
+    assert config.rollup_path() == tmp_path / "r.duckdb"
+    assert config.predictive_path() == tmp_path / "p.duckdb"
+    assert config.rollup_var() == "ROLLUP_DUCKDB"
+    assert config.predictive_var() == "PREDICTIVE_DUCKDB"
+
+
+# ---------------- A/B payload equality ----------------
+
+_CALLS = [
+    ("GET", "/health", None),
+    ("GET", "/dyad-status",
+     {"iso1": "USA", "iso2": "IRN", "as_of": "2026-09-30"}),
+    ("GET", "/dyad-status",
+     {"iso1": "USA", "iso2": "XXX", "as_of": "2026-09-30"}),
+    ("GET", "/watchlist", {"as_of": "2026-09-30"}),
+    ("GET", "/pcs-series", {"iso1": "USA", "iso2": "IRN"}),
+    ("GET", "/pcs-series",
+     {"dyads": "USA_IRN,USA_GBR", "basic": "1"}),
+    ("GET", "/census", {"as_of": "2026-09-30"}),
+    ("GET", "/census-series", None),
+]
+
+
+def _normalized(body):
+    """Replace the engine-naming provenance label for comparison."""
+    if isinstance(body, dict):
+        prov = body.get("provenance")
+        if isinstance(prov, dict) and "source" in prov:
+            prov = dict(prov)
+            prov["source"] = "<engine>"
+            body = {**body, "provenance": prov}
+    return body
+
+
+def test_payloads_identical_across_engines(
+        stores, monkeypatch: pytest.MonkeyPatch) -> None:
+    (rollup_sq, pred_sq), (rollup_dk, pred_dk) = stores
+    monkeypatch.setenv("API_VERSION_MODE", "strict")
+    monkeypatch.delenv("DDA_SQLITE", raising=False)
+    monkeypatch.delenv("DDA_SETS_JSON", raising=False)
+    monkeypatch.delenv("EVENT_DETAIL_SQLITE", raising=False)
+    monkeypatch.delenv("MIRROR_SQLITE", raising=False)
+
+    def run(rollup_var: str, rollup: Path,
+            pred_var: str, pred: Path):
+        monkeypatch.delenv("ROLLUP_SQLITE", raising=False)
+        monkeypatch.delenv("ROLLUP_DUCKDB", raising=False)
+        monkeypatch.delenv("PREDICTIVE_SQLITE", raising=False)
+        monkeypatch.delenv("PREDICTIVE_DUCKDB", raising=False)
+        monkeypatch.setenv(rollup_var, str(rollup))
+        monkeypatch.setenv(pred_var, str(pred))
+        client = TestClient(create_app())
+        out = []
+        for _method, path, params in _CALLS:
+            resp = client.get(path, params=params)
+            out.append((resp.status_code, _normalized(resp.json())))
+        return out
+
+    sqlite_out = run("ROLLUP_SQLITE", rollup_sq,
+                     "PREDICTIVE_SQLITE", pred_sq)
+    duck_out = run("ROLLUP_DUCKDB", rollup_dk,
+                   "PREDICTIVE_DUCKDB", pred_dk)
+    for call, s, d in zip(_CALLS, sqlite_out, duck_out):
+        assert s == d, f"payload mismatch on {call}: {s} != {d}"
+    # And the DuckDB run really did serve data (not empty 503s).
+    # _CALLS order: health, dyad-status, dyad-status(unknown),
+    # watchlist, pcs-series, pcs-series bulk, census, census-series.
+    assert duck_out[1][0] == 200
+    assert duck_out[3][0] == 200
+    assert duck_out[4][0] == 200
