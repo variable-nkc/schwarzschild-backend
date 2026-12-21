@@ -935,46 +935,55 @@ def _load_rows(
     rows = [dict(r) for r in raw
             if r["geo_country"] in (iso1, iso2)]
 
-    # The mirror carries no index on gdelt_actors, so resolving
-    # names is the expensive step if done naively: an IN(...)
-    # lookup per chunk costs a full 2.9M-row scan per chunk
-    # (measured 4.3s for a heavy dyad), and iterating the table
-    # in Python is no better (~4s of row overhead). A temp-table
-    # join keeps the single unavoidable scan in C and probes
-    # the temp PK per row: ~0.9s for the same dyad. (An index
-    # on gdelt_actors(id) would make this moot; index builds
-    # are the operator's call, not this endpoint's.)
+    # Actor-name resolution: chunked IN-probes against the
+    # actors table's key (rewritten 2026-12-21, Dan's call).
+    # The slim store's ed_actors.id is its INTEGER PRIMARY
+    # KEY (a rowid alias — direct probes), and the mirror
+    # build carries idx_actors_id on gdelt_actors(id), so
+    # each chunk is a run of key probes. This replaces the
+    # temp-table join that used to sit here: it existed only
+    # because the mirror once had no actors index, when an
+    # IN chunk cost a full 2.9M-row scan per chunk (4.3 s for
+    # a heavy dyad) against the temp join's single scan
+    # (~0.9 s); it also blocked DuckDB serving outright —
+    # temp tables are session-scoped there and invisible
+    # across app.db's per-execute cursors, and this step's
+    # executemany was the backend's only one. IN-probes are
+    # plain portable SQL on both engines. Chunks of 900 stay
+    # under SQLite's bound-variable limit on any build; on a
+    # legacy mirror built before idx_actors_id, the worst
+    # case is a handful of full scans (one per chunk), never
+    # one per actor.
     wanted = {r["a1"] for r in rows} | {r["a2"] for r in rows}
     wanted.discard(None)
     actors: dict[int, dict] = {}
     if wanted:
-        conn.execute(
-            "CREATE TEMP TABLE _want_actors (id INTEGER PRIMARY KEY)")
-        try:
-            conn.executemany(
-                "INSERT INTO _want_actors VALUES (?)",
-                [(aid,) for aid in wanted],
-            )
+        ids: list[int] = []
+        for raw_id in wanted:
+            try:
+                ids.append(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+        ids.sort()
+        if source == "slim":
+            select = ("SELECT a.id, a.full_name, a.subtype1_code, "
+                      "a.parent_code FROM ed_actors a "
+                      "WHERE a.id IN ({})")
+        else:
+            select = ("SELECT a.id, a.full_name, a.subtype1_code "
+                      "FROM gdelt_actors a "
+                      "WHERE a.id IN ({})")
+        for start in range(0, len(ids), 900):
+            chunk = ids[start:start + 900]
+            marks = ", ".join("?" * len(chunk))
+            actor_rows = conn.execute(select.format(marks), chunk)
             if source == "slim":
-                actor_rows = conn.execute(
-                    "SELECT a.id, a.full_name, a.subtype1_code, "
-                    "a.parent_code "
-                    "FROM ed_actors a "
-                    "JOIN _want_actors w ON w.id = a.id"
-                )
                 for aid, name, sub, parent in actor_rows:
                     actors[aid] = {"name": name, "subtype": sub,
                                    "parent": parent}
             else:
-                actor_rows = conn.execute(
-                    "SELECT a.id, a.full_name, a.subtype1_code "
-                    "FROM gdelt_actors a "
-                    "JOIN _want_actors w ON w.id = a.id"
-                )
                 for aid, name, sub in actor_rows:
                     actors[aid] = {"name": name, "subtype": sub}
-        finally:
-            conn.execute("DROP TABLE IF EXISTS _want_actors")
     for r in rows:
         a1 = actors.get(r["a1"]) or {}
         a2 = actors.get(r["a2"]) or {}
