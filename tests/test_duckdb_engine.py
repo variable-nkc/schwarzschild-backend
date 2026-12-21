@@ -122,6 +122,12 @@ def _build_rollup(path: Path) -> Path:
         conn.execute(
             f"INSERT INTO dyad_status_rollup ({', '.join(COLUMNS)}) "
             f"VALUES ({ph})", [row[c] for c in COLUMNS])
+    # Real rollups carry this index and LC-09's peer queries
+    # name it in their INDEXED BY hint; without it the SQLite
+    # run 503s where DuckDB (no hints) serves fine.
+    conn.execute(
+        "CREATE INDEX idx_rollup_dyad "
+        "ON dyad_status_rollup (iso1, iso2, as_of)")
     conn.commit()
     conn.close()
     return path
@@ -256,6 +262,22 @@ _CALLS = [
      {"dyads": "USA_IRN,USA_GBR", "basic": "1"}),
     ("GET", "/census", {"as_of": "2026-09-30"}),
     ("GET", "/census-series", None),
+    # The rollup-backed /lc/ endpoints (LC-09 regression,
+    # 2026-12-21: fetch_lc09's INDEXED BY hint and
+    # date(?, '-45 days') were SQLite-only and made LC-09
+    # the one page that failed against the DuckDB stores;
+    # the rest of the LC family rides along so the whole
+    # class stays covered).
+    ("GET", "/lc/lc-01",
+     {"iso1": "USA", "iso2": "IRN", "as_of": "2026-09-30"}),
+    ("GET", "/lc/lc-02",
+     {"iso1": "USA", "iso2": "IRN", "as_of": "2026-09-30"}),
+    ("GET", "/lc/lc-05",
+     {"iso1": "USA", "iso2": "IRN", "as_of": "2026-09-30"}),
+    ("GET", "/lc/lc-08",
+     {"iso1": "USA", "iso2": "IRN", "as_of": "2026-09-30"}),
+    ("GET", "/lc/lc-09",
+     {"iso1": "USA", "iso2": "IRN", "as_of": "2026-09-30"}),
 ]
 
 
@@ -302,7 +324,11 @@ def test_payloads_identical_across_engines(
         assert s == d, f"payload mismatch on {call}: {s} != {d}"
     # And the DuckDB run really did serve data (not empty 503s).
     # _CALLS order: health, dyad-status, dyad-status(unknown),
-    # watchlist, pcs-series, pcs-series bulk, census, census-series.
+    # watchlist, pcs-series, pcs-series bulk, census, census-series,
+    # lc-01, lc-02, lc-05, lc-08, lc-09.
     assert duck_out[1][0] == 200
     assert duck_out[3][0] == 200
     assert duck_out[4][0] == 200
+    assert duck_out[12][0] == 200
+    assert duck_out[12][1]["data"]["peers"], \
+        "lc-09 under DuckDB returned no peers"

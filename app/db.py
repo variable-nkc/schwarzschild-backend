@@ -134,6 +134,11 @@ class _DuckCursor:
 class _DuckConnection:
     """A read-only DuckDB connection with the sqlite3 surface."""
 
+    #: Engine name, so store code can branch on it via
+    #: ``getattr(conn, "engine", "sqlite")`` — a plain
+    #: sqlite3 connection carries no such attribute.
+    engine = "duckdb"
+
     def __init__(self, path: Path | str):
         try:
             import duckdb

@@ -1265,6 +1265,23 @@ def fetch_lc09(
             },
             "peers": [],
         }
+    # Engine portability (DuckDB serving, found 2026-12-21 —
+    # LC-09 was the only page that failed against the DuckDB
+    # stores): the INDEXED BY hint is SQLite-only syntax that
+    # DuckDB rejects at parse, and it exists to steer SQLite's
+    # planner, so it is emitted only for SQLite connections
+    # (DuckDB has no index hints and needs no steering for
+    # this slice). The 45-day window bound is likewise
+    # computed in Python instead of SQLite's
+    # date(?, '-45 days'), whose two-argument form DuckDB's
+    # date() rejects. SQLite behaviour is byte-identical.
+    _indexed_by = (
+        "" if getattr(conn, "engine", "sqlite") == "duckdb"
+        else " INDEXED BY idx_rollup_dyad"
+    )
+    _eff_date = effective if isinstance(effective, date) \
+        else date.fromisoformat(str(effective))
+    _window_start = (_eff_date - timedelta(days=45)).isoformat()
     peer_rows = conn.execute(
         # INDEXED BY is load-bearing, not cosmetic: without
         # it the planner picks idx_rollup_asof_label (as_of=?)
@@ -1274,7 +1291,7 @@ def fetch_lc09(
         # the dyad index the same query is 0.02s. Real rollup
         # DBs carry idx_rollup_dyad (iso1, iso2, as_of).
         "SELECT iso1, iso2, temperature, days_present_7, v_7d "
-        "FROM dyad_status_rollup INDEXED BY idx_rollup_dyad "
+        "FROM dyad_status_rollup" + _indexed_by + " "
         "WHERE iso1 = ? AND iso2 != ? "
         "AND as_of = ?",
         (iso1, iso2, effective),
@@ -1304,11 +1321,11 @@ def fetch_lc09(
     # table row to check as_of (0.24s measured); the dyad index
     # checks as_of from the index itself (0.05s measured).
     for r in conn.execute(
-        "SELECT iso1, iso2, temperature FROM dyad_status_rollup "
-        "INDEXED BY idx_rollup_dyad "
-        "WHERE iso1 = ? AND as_of < ? AND as_of >= date(?, '-45 days') "
+        "SELECT iso1, iso2, temperature FROM dyad_status_rollup"
+        + _indexed_by + " "
+        "WHERE iso1 = ? AND as_of < ? AND as_of >= ? "
         "ORDER BY as_of DESC",
-        (iso1, effective, effective),
+        (iso1, effective, _window_start),
     ):
         key = (r["iso1"], r["iso2"])
         if key not in wanted:
