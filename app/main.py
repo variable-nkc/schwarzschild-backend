@@ -1184,22 +1184,29 @@ def create_app() -> FastAPI:
         # (Dan, 2026-11-03, as reviewed: rollup / DDA /
         # poc_base subsections + cross-store block + trend
         # series + provenance header). Needs all three stores
-        # (ROLLUP_SQLITE, DDA_SQLITE, MIRROR_SQLITE); any
-        # unset means 503, same discipline as the other dev
-        # endpoints. Same version gate. A store with no data
-        # at or before the as-of yields a no_data block, not
-        # a 404 — the section renders what exists.
+        # AS SERVED (revised 2026-12-22, Dan): the rollup via
+        # config.rollup_path (SQLite or DuckDB var), the DDA
+        # via config.dda_db (slim event store preferred,
+        # sidecar fallback) and the events via
+        # _event_detail_db (slim preferred, mirror fallback),
+        # so a slim-only deployment serves health instead of
+        # 503ing on the unset sidecar/mirror vars. Any source
+        # unconfigured means 503, same discipline as the other
+        # dev endpoints. Same version gate. A store with no
+        # data at or before the as-of yields a no_data block,
+        # not a 404 — the section renders what exists.
         from . import health_store
 
         rollup = config.rollup_path()
-        dda = config.dda_path()
-        mirror = config.mirror_path()
-        if rollup is None or dda is None or mirror is None:
+        dda, dda_source, _dda_fell_back = config.dda_db()
+        events, events_source, _ev_fell_back = _event_detail_db()
+        if rollup is None or dda is None or events is None:
             missing = [
                 n
                 for n, p in (("ROLLUP_SQLITE or ROLLUP_DUCKDB", rollup),
-                             ("DDA_SQLITE", dda),
-                             ("MIRROR_SQLITE", mirror))
+                             ("DDA_SQLITE or EVENT_DETAIL_SQLITE", dda),
+                             ("MIRROR_SQLITE or EVENT_DETAIL_SQLITE",
+                              events))
                 if p is None
             ]
             provenance = Provenance(
@@ -1221,22 +1228,25 @@ def create_app() -> FastAPI:
         warnings, error = _version_gate(provenance, api_version)
         if error is not None:
             return error
-        if not rollup.exists() or not dda.exists() or not mirror.exists():
+        if not rollup.exists() or not dda.exists() \
+                or not events.exists():
             return _fail(
                 provenance, warnings, 503, "db_missing",
-                "Configured rollup, DDA, or mirror file not found.",
+                "Configured rollup, DDA, or event-store file not found.",
             )
         try:
             rconn = health_store.connect(rollup)
             try:
                 dconn = health_store.connect(dda)
                 try:
-                    mconn = health_store.connect(mirror)
+                    econn = health_store.connect(events)
                     try:
                         data = health_store.fetch_health(
-                            rconn, dconn, mconn, as_of)
+                            rconn, dconn, econn, as_of,
+                            dda_source=dda_source,
+                            events_source=events_source)
                     finally:
-                        mconn.close()
+                        econn.close()
                 finally:
                     dconn.close()
             finally:
@@ -1244,7 +1254,7 @@ def create_app() -> FastAPI:
         except (sqlite3.Error, OSError, ValueError) as exc:
             return _fail(
                 provenance, warnings, 503, "db_error",
-                f"Could not read rollup, DDA, or mirror: {exc}",
+                f"Could not read rollup, DDA, or event store: {exc}",
             )
         return _ok(provenance, warnings, data)
 

@@ -161,10 +161,10 @@ def dda_path() -> Path | None:
 
     DDA *serving* resolves through dda_db() below (the slim
     event store is preferred when configured); this raw path
-    remains the sidecar itself, and /dev/health reads it
-    directly — its cross-store checks stay on the sidecar
-    (Dan, 2026-11-30: health scoped out of the slim-store
-    adapters).
+    remains the sidecar itself. /dev/health resolved through
+    dda_db() too since 2026-12-22 (Dan) — the 2026-11-30
+    scoping that kept health on the sidecar directly is
+    superseded.
     """
     raw = os.getenv("DDA_SQLITE", "").strip()
     return Path(raw) if raw else None

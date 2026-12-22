@@ -118,6 +118,30 @@ hardcoded baseline is needed at current scale;
 Dan's hardcoded allowance stands as a fallback only,
 with a "baseline as of" caption and refresh rule if it
 is ever used, since a stale baseline masks real drops.
+
+Source resolution (revised 2026-12-22, Dan): health reads
+the stores AS SERVED, through the same resolvers as the
+endpoints it monitors — the DDA block reads whichever
+database config.dda_db() resolves (the slim event store
+preferred, the sidecar as fallback) and the events block
+reads whichever the Event Detail resolution serves (the
+slim store's ed_events preferred, the poc_base mirror's
+gdelt_events_core as fallback). This supersedes the
+2026-11-30 scoping that kept health on the sidecar and
+mirror directly: a deployment running off the slim store
+alone (no sidecar, no mirror) now gets a health page
+instead of a 503, and the page evaluates the set that is
+actually serving. The slim store is built from poc_base
+and carries its events one-for-one, so the events block
+keeps its "poc_base" name; provenance.events_source and
+provenance.dda_source say which file served each block.
+The slim events reads apply the mirror reads' own pair
+filters (both country codes present, actor1 != actor2)
+to ed_events' verbatim country columns, and decode its
+Julian-day integer dates with the backend's established
+offset (event_detail_store._ED_DATE_OFFSET). Every
+connection arrives via app.db, so each store may be
+SQLite or DuckDB by file suffix, in any combination.
 """
 
 from __future__ import annotations
@@ -172,6 +196,38 @@ def _earliest(con: sqlite3.Connection, table: str, col: str) -> date | None:
     row = con.execute(f"SELECT MIN({col}) AS m FROM {table}").fetchone()
     raw = row["m"] if row is not None else None
     return date.fromisoformat(raw) if raw else None
+
+
+# Slim-store event dates: ed_events.d is floor(julianday(date)),
+# the same encode event_detail_store decodes with
+# _ED_DATE_OFFSET (the slim builder's toordinal() + 1721424).
+_ED_DATE_OFFSET = 1721424
+
+
+def _ed_encode(day: date) -> int:
+    return day.toordinal() + _ED_DATE_OFFSET
+
+
+def _ed_decode(raw: int) -> date:
+    return date.fromordinal(raw - _ED_DATE_OFFSET)
+
+
+def _latest_ed(con: sqlite3.Connection,
+               requested: date | None) -> date | None:
+    if requested is None:
+        row = con.execute("SELECT MAX(d) AS m FROM ed_events").fetchone()
+    else:
+        row = con.execute(
+            "SELECT MAX(d) AS m FROM ed_events WHERE d <= ?",
+            (_ed_encode(requested),)).fetchone()
+    raw = row["m"] if row is not None else None
+    return _ed_decode(raw) if raw is not None else None
+
+
+def _earliest_ed(con: sqlite3.Connection) -> date | None:
+    row = con.execute("SELECT MIN(d) AS m FROM ed_events").fetchone()
+    raw = row["m"] if row is not None else None
+    return _ed_decode(raw) if raw is not None else None
 
 
 def _pct(count: float, baseline: float | None) -> float | None:
@@ -270,15 +326,20 @@ def _freshness(eval_day: date | None, ref_day: date) -> dict:
 
 def fetch_health(rollup_conn: sqlite3.Connection,
                  dda_conn: sqlite3.Connection,
-                 mirror_conn: sqlite3.Connection,
-                 as_of: str | None) -> dict:
+                 events_conn: sqlite3.Connection,
+                 as_of: str | None,
+                 dda_source: str = "sidecar",
+                 events_source: str = "mirror") -> dict:
     requested = _parse_requested(as_of)
 
     rollup_eval = _latest(rollup_conn, "dyad_status_rollup", "as_of",
                           requested)
     dda_eval = _latest(dda_conn, "dda", "obs_date", requested)
-    pb_eval = _latest(mirror_conn, "gdelt_events_core", "event_date",
-                      requested)
+    if events_source == "slim":
+        pb_eval = _latest_ed(events_conn, requested)
+    else:
+        pb_eval = _latest(events_conn, "gdelt_events_core",
+                          "event_date", requested)
     evals = [e for e in (rollup_eval, dda_eval, pb_eval) if e is not None]
     if not evals:
         return {"status": "no_data", "requested_as_of": as_of,
@@ -294,7 +355,11 @@ def fetch_health(rollup_conn: sqlite3.Connection,
 
     rollup_first = _earliest(rollup_conn, "dyad_status_rollup", "as_of")
     dda_first = _earliest(dda_conn, "dda", "obs_date")
-    pb_first = _earliest(mirror_conn, "gdelt_events_core", "event_date")
+    if events_source == "slim":
+        pb_first = _earliest_ed(events_conn)
+    else:
+        pb_first = _earliest(events_conn, "gdelt_events_core",
+                             "event_date")
 
     # --- rollup per-as-of aggregates (covering indexes) ---
     # GROUP BY in SQL, not row iteration in Python: the
@@ -351,24 +416,45 @@ def fetch_health(rollup_conn: sqlite3.Connection,
         dda_present[d] = len(pairs)
 
     # --- poc_base per-day aggregates + pair sets ---
+    # Mirror source: gdelt_events_core (ISO text dates).
+    # Slim source: ed_events (Julian-day integer dates, country
+    # codes verbatim) with the same pair filters, so the two
+    # sources' blocks are directly comparable.
     pb_present: dict = {}
     pb_events: dict = {}
     pb_pairs: dict = {}
-    for ev_d, cnt in mirror_conn.execute(
-            "SELECT event_date, COUNT(*) FROM gdelt_events_core"
-            " WHERE event_date >= ? AND event_date <= ?"
-            " GROUP BY event_date", win_iso):
-        pb_events[date.fromisoformat(ev_d)] = cnt
-    for ev_d, a1, a2 in mirror_conn.execute(
-            "SELECT event_date, actor1_country_code,"
-            " actor2_country_code FROM gdelt_events_core"
-            " WHERE event_date >= ? AND event_date <= ?"
-            " AND actor1_country_code IS NOT NULL"
-            " AND actor2_country_code IS NOT NULL"
-            " AND actor1_country_code != actor2_country_code"
-            " GROUP BY event_date, actor1_country_code,"
-            " actor2_country_code", win_iso):
-        pb_pairs.setdefault(date.fromisoformat(ev_d), set()).add((a1, a2))
+    if events_source == "slim":
+        win_jd = (_ed_encode(win_start), _ed_encode(win_end))
+        for ev_jd, cnt in events_conn.execute(
+                "SELECT d, COUNT(*) FROM ed_events"
+                " WHERE d >= ? AND d <= ?"
+                " GROUP BY d", win_jd):
+            pb_events[_ed_decode(ev_jd)] = cnt
+        for ev_jd, a1, a2 in events_conn.execute(
+                "SELECT d, iso1, iso2 FROM ed_events"
+                " WHERE d >= ? AND d <= ?"
+                " AND iso1 IS NOT NULL"
+                " AND iso2 IS NOT NULL"
+                " AND iso1 != iso2"
+                " GROUP BY d, iso1, iso2", win_jd):
+            pb_pairs.setdefault(_ed_decode(ev_jd), set()).add((a1, a2))
+    else:
+        for ev_d, cnt in events_conn.execute(
+                "SELECT event_date, COUNT(*) FROM gdelt_events_core"
+                " WHERE event_date >= ? AND event_date <= ?"
+                " GROUP BY event_date", win_iso):
+            pb_events[date.fromisoformat(ev_d)] = cnt
+        for ev_d, a1, a2 in events_conn.execute(
+                "SELECT event_date, actor1_country_code,"
+                " actor2_country_code FROM gdelt_events_core"
+                " WHERE event_date >= ? AND event_date <= ?"
+                " AND actor1_country_code IS NOT NULL"
+                " AND actor2_country_code IS NOT NULL"
+                " AND actor1_country_code != actor2_country_code"
+                " GROUP BY event_date, actor1_country_code,"
+                " actor2_country_code", win_iso):
+            pb_pairs.setdefault(date.fromisoformat(ev_d),
+                                set()).add((a1, a2))
     for d, pairs in pb_pairs.items():
         pb_present[d] = len(pairs)
 
@@ -563,6 +649,8 @@ def fetch_health(rollup_conn: sqlite3.Connection,
             pb_first.isoformat() if pb_first else None,
             pb_eval.isoformat() if pb_eval else None,
         ],
+        "dda_source": dda_source,
+        "events_source": events_source,
         "rollup_vintage": None,
         "rollup_build_id": None,
     }

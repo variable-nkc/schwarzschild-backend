@@ -240,3 +240,135 @@ def test_missing_config_503(tmp_path: Path,
                       params={"as_of": "2026-09-30", "api_version": "1"})
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "db_missing"
+
+
+# ------------------------------------------------------------------
+# Served-source resolution (Dan, 2026-12-22): the slim event
+# store can serve both the DDA block (its verbatim dda table)
+# and the events block (ed_events), with the sidecar/mirror
+# as fallbacks — the same resolvers the endpoints use.
+# ------------------------------------------------------------------
+
+def _build_rollup_file(path: Path) -> Path:
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE dyad_status_rollup (iso1 TEXT, iso2 TEXT,"
+        " as_of TEXT, v_7d REAL, temperature REAL, label TEXT,"
+        " vintage INTEGER, build_id TEXT)"
+    )
+    for day in _days():
+        for iso1, iso2, v_7d, label in ROLLUP_DYADS:
+            lab = label
+            if (iso1, iso2) == ("I", "J") and day == date(2026, 9, 29):
+                lab = "atypical"
+            con.execute(
+                "INSERT INTO dyad_status_rollup VALUES (?, ?, ?, ?,"
+                " 0.5, ?, 366, 'test-build')",
+                (iso1, iso2, day.isoformat(), v_7d, lab),
+            )
+    con.commit()
+    con.close()
+    return path
+
+
+def _build_slim_file(path: Path) -> Path:
+    """The slim event store carrying the SAME data as the
+    classic fixture's sidecar + mirror: the dda table
+    verbatim (real slim column order, id first) and
+    ed_events with the mirror's rows Julian-encoded. The
+    mirror's null-country row cannot exist here (the real
+    build's country columns are NOT NULL), so a second
+    domestic row (Y,Y) carries the pair exclusion instead:
+    still 5 events a day, 3 pairs."""
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE dda (id INTEGER, iso1 TEXT, iso2 TEXT,"
+        " obs_date TEXT, cameo_code TEXT, obs_count INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE ed_events (d INTEGER, iso1 TEXT,"
+        " iso2 TEXT, cameo TEXT, geo_id INTEGER, a1 INTEGER,"
+        " a2 INTEGER, sources INTEGER, articles INTEGER,"
+        " mentions INTEGER, tone REAL, domain_id INTEGER)"
+    )
+    row_id = 0
+    for day in _days():
+        if day == date(2026, 9, 27):
+            continue
+        for iso1, iso2 in (("A", "B"), ("C", "D"), ("E", "F")):
+            row_id += 1
+            con.execute(
+                "INSERT INTO dda VALUES (?, ?, ?, ?, '001', 1)",
+                (row_id, iso1, iso2, day.isoformat()),
+            )
+        jd = day.toordinal() + 1721424
+        for a1, a2 in (("A", "B"), ("C", "D"), ("E", "F"),
+                       ("X", "X"), ("Y", "Y")):
+            con.execute(
+                "INSERT INTO ed_events VALUES (?, ?, ?, '001',"
+                " NULL, NULL, NULL, 1, 1, 1, 0.0, NULL)",
+                (jd, a1, a2),
+            )
+    con.commit()
+    con.close()
+    return path
+
+
+@pytest.fixture()
+def health_env_slim(tmp_path: Path,
+                    monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    rollup = _build_rollup_file(tmp_path / "rollup.sqlite")
+    slim = _build_slim_file(tmp_path / "slim.sqlite")
+    monkeypatch.setenv("ROLLUP_SQLITE", str(rollup))
+    monkeypatch.setenv("EVENT_DETAIL_SQLITE", str(slim))
+    monkeypatch.delenv("DDA_SQLITE", raising=False)
+    monkeypatch.delenv("MIRROR_SQLITE", raising=False)
+    monkeypatch.setenv("API_VERSION_MODE", "strict")
+    return TestClient(create_app())
+
+
+def test_slim_store_sources(health_env_slim: TestClient):
+    # No sidecar and no mirror configured at all: health
+    # serves from the slim store alone, and every block
+    # matches the classic fixture's values.
+    data = _get(health_env_slim, "2026-09-30")
+    assert data["status"] == "ok"
+    assert data["provenance"]["dda_source"] == "slim"
+    assert data["provenance"]["events_source"] == "slim"
+    assert data["provenance"]["events_range"] == ["2026-09-02",
+                                                  "2026-09-30"]
+    dda = data["dda"]
+    assert dda["freshness"]["eval_date"] == "2026-09-30"
+    assert dda["dyads_present"]["count"] == 3
+    assert dda["records"]["count"] == 3
+    assert dda["records"]["baseline"] == pytest.approx(3.0)
+    assert dda["non_insufficient"]["count"] == 3
+    series = dict(dda["records"]["series"])
+    assert series["2026-09-27"] == 0
+    pb = data["poc_base"]
+    assert pb["freshness"]["eval_date"] == "2026-09-30"
+    assert pb["dyads_present"]["count"] == 3
+    assert pb["events"]["count"] == 5  # 3 pairs + 2 domestic
+    assert pb["events"]["baseline"] == pytest.approx(5.0)
+    assert pb["non_insufficient"]["count"] == 3
+    cross = data["cross_store"]
+    assert cross["common_date"] == "2026-09-30"
+    assert cross["dda_events_sum"] == 3
+    assert cross["poc_base_events"] == 5
+    assert cross["volume_ratio"]["ratio"] == pytest.approx(0.6)
+    assert cross["dyad_jaccard"]["ratio"] == pytest.approx(1.0)
+
+
+def test_slim_configured_but_missing_falls_back(
+        health_env: TestClient, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch):
+    # EVENT_DETAIL_SQLITE points at a file that does not
+    # exist: both resolvers fall back (sidecar + mirror),
+    # and the provenance says so.
+    monkeypatch.setenv("EVENT_DETAIL_SQLITE",
+                       str(tmp_path / "no_such_slim.sqlite"))
+    data = _get(health_env, "2026-09-30")
+    assert data["provenance"]["dda_source"] == "sidecar"
+    assert data["provenance"]["events_source"] == "mirror"
+    assert data["dda"]["records"]["count"] == 3
+    assert data["poc_base"]["events"]["count"] == 5

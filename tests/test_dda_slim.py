@@ -6,8 +6,11 @@ config.dda_db: slim when configured and present, the sidecar
 (DDA_SQLITE) as fallback, the served source named in the dev
 endpoints' provenance and in the payload stamp (the slim
 store's _ed_meta, mapped into the sidecar idiom by
-fetch_sidecar_meta). /dev/health is deliberately NOT part of
-the adapter: its cross-store checks keep reading the sidecar.
+fetch_sidecar_meta). /dev/health was deliberately NOT part
+of the adapter at first (2026-11-30: its cross-store checks
+kept reading the sidecar); since 2026-12-22 (Dan) health
+resolves its sources as served, like every other reader —
+see test_health_follows_served_sources below.
 
 Same discipline as test_dev_dda.py: small SQLite fixtures in
 a temporary directory, monkeypatched environment per test.
@@ -251,7 +254,8 @@ def test_lc07_stamp_from_slim(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------------
-# /dev/health stays on the sidecar (Dan, 2026-11-30).
+# /dev/health follows the served sources (Dan, 2026-12-22;
+# supersedes the 2026-11-30 stay-on-the-sidecar scoping).
 # Fixture mirrors test_health.py's calendar and dyads.
 # ------------------------------------------------------------------
 
@@ -339,20 +343,35 @@ def health_with_slim(tmp_path, monkeypatch):
     con.commit()
     con.close()
 
-    # A slim store whose dda table would give unmistakably
-    # different health numbers (one dyad, obs_count 500) if
-    # health ever read it.
+    # A slim store whose dda table and ed_events give
+    # unmistakably different health numbers (one dyad,
+    # obs_count 500; two events a day) from the sidecar's
+    # and mirror's, so the test proves which file health
+    # actually read.
     slim = tmp_path / "slim.sqlite"
     con = sqlite3.connect(slim)
     con.execute(
         "CREATE TABLE dda (iso1 TEXT, iso2 TEXT, obs_date TEXT,"
         " cameo_code TEXT, obs_count INTEGER)"
     )
+    con.execute(
+        "CREATE TABLE ed_events (d INTEGER, iso1 TEXT,"
+        " iso2 TEXT, cameo TEXT, geo_id INTEGER, a1 INTEGER,"
+        " a2 INTEGER, sources INTEGER, articles INTEGER,"
+        " mentions INTEGER, tone REAL, domain_id INTEGER)"
+    )
     for day in _h_days():
         con.execute(
             "INSERT INTO dda VALUES ('Z', 'Z', ?, '001', 500)",
             (day.isoformat(),),
         )
+        jd = day.toordinal() + 1721424
+        for _ in range(2):
+            con.execute(
+                "INSERT INTO ed_events VALUES (?, 'Z', 'Y',"
+                " '001', NULL, NULL, NULL, 1, 1, 1, 0.0, NULL)",
+                (jd,),
+            )
     con.commit()
     con.close()
 
@@ -364,14 +383,19 @@ def health_with_slim(tmp_path, monkeypatch):
     return TestClient(create_app())
 
 
-def test_health_stays_on_sidecar(health_with_slim):
+def test_health_follows_served_sources(health_with_slim):
     resp = health_with_slim.get(
         "/dev/health", params={"as_of": "2026-09-30",
                                "api_version": "1"}
     )
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
-    # The sidecar's numbers (3 dyads, sum 3), not the slim
-    # store's (1 dyad, sum 500).
-    assert data["dda"]["records"]["count"] == 3
-    assert data["cross_store"]["dda_events_sum"] == 3
+    # The slim store's numbers, not the sidecar's/mirror's:
+    # DDA records 1 row (sum 500), events 2 a day — health
+    # resolves both through the served-source resolvers
+    # since 2026-12-22.
+    assert data["dda"]["records"]["count"] == 1
+    assert data["cross_store"]["dda_events_sum"] == 500
+    assert data["poc_base"]["events"]["count"] == 2
+    assert data["provenance"]["dda_source"] == "slim"
+    assert data["provenance"]["events_source"] == "slim"

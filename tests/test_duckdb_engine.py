@@ -332,3 +332,187 @@ def test_payloads_identical_across_engines(
     assert duck_out[12][0] == 200
     assert duck_out[12][1]["data"]["peers"], \
         "lc-09 under DuckDB returned no peers"
+
+
+# ---------------- /dev/health across source sets ----------------
+# Health resolves three sources (rollup, DDA, events) and,
+# since 2026-12-22, follows the served-source resolvers:
+# DDA and events may each come from the slim event store
+# instead of the sidecar / mirror. Every store may be
+# SQLite or DuckDB by file suffix, in any combination.
+# Fixtures carry test_health.py's calendar and dyads (the
+# slim file holds the same data: dda verbatim, ed_events
+# Julian-encoded; the mirror's null-country row becomes a
+# second domestic row, as in test_health's slim fixture).
+
+_HEALTH_DYADS = [
+    ("A", "B", 100, "hot"),
+    ("C", "D", 50, "steady"),
+    ("E", "F", 30, "drifting"),
+    ("G", "H", 0, "insufficient"),
+    ("K", "L", 10, "insufficient"),
+    ("I", "J", 0, "insufficient"),
+]
+
+
+def _health_days():
+    from datetime import date, timedelta
+    day = date(2026, 9, 2)
+    while day <= date(2026, 9, 30):
+        yield day
+        day += timedelta(days=1)
+
+
+def _build_health_stores(tmp_path: Path) -> dict:
+    from datetime import date
+    rollup = tmp_path / "rollup.sqlite"
+    con = sqlite3.connect(rollup)
+    con.execute(
+        "CREATE TABLE dyad_status_rollup (iso1 TEXT, iso2 TEXT,"
+        " as_of TEXT, v_7d REAL, temperature REAL, label TEXT,"
+        " vintage INTEGER, build_id TEXT)")
+    for day in _health_days():
+        for iso1, iso2, v_7d, label in _HEALTH_DYADS:
+            lab = label
+            if (iso1, iso2) == ("I", "J") \
+                    and day == date(2026, 9, 29):
+                lab = "atypical"
+            con.execute(
+                "INSERT INTO dyad_status_rollup VALUES (?, ?, ?,"
+                " ?, 0.5, ?, 366, 'test-build')",
+                (iso1, iso2, day.isoformat(), v_7d, lab))
+    con.commit()
+    con.close()
+
+    dda = tmp_path / "dda.sqlite"
+    con = sqlite3.connect(dda)
+    con.execute(
+        "CREATE TABLE dda (iso1 TEXT, iso2 TEXT, obs_date TEXT,"
+        " cameo_code TEXT, obs_count INTEGER)")
+    for day in _health_days():
+        if day == date(2026, 9, 27):
+            continue
+        for iso1, iso2 in (("A", "B"), ("C", "D"), ("E", "F")):
+            con.execute(
+                "INSERT INTO dda VALUES (?, ?, ?, '001', 1)",
+                (iso1, iso2, day.isoformat()))
+    con.commit()
+    con.close()
+
+    mirror = tmp_path / "mirror.sqlite"
+    con = sqlite3.connect(mirror)
+    con.execute(
+        "CREATE TABLE gdelt_events_core (event_date TEXT,"
+        " actor1_country_code TEXT, actor2_country_code TEXT,"
+        " is_root_event INTEGER)")
+    for day in _health_days():
+        if day == date(2026, 9, 27):
+            continue
+        for a1, a2 in (("A", "B"), ("C", "D"), ("E", "F")):
+            con.execute(
+                "INSERT INTO gdelt_events_core VALUES"
+                " (?, ?, ?, 1)", (day.isoformat(), a1, a2))
+        con.execute(
+            "INSERT INTO gdelt_events_core VALUES (?, 'X', 'X', 1)",
+            (day.isoformat(),))
+        con.execute(
+            "INSERT INTO gdelt_events_core VALUES"
+            " (?, NULL, 'B', 0)", (day.isoformat(),))
+    con.commit()
+    con.close()
+
+    slim = tmp_path / "slim.sqlite"
+    con = sqlite3.connect(slim)
+    con.execute(
+        "CREATE TABLE dda (id INTEGER, iso1 TEXT, iso2 TEXT,"
+        " obs_date TEXT, cameo_code TEXT, obs_count INTEGER)")
+    con.execute(
+        "CREATE TABLE ed_events (d INTEGER, iso1 TEXT,"
+        " iso2 TEXT, cameo TEXT, geo_id INTEGER, a1 INTEGER,"
+        " a2 INTEGER, sources INTEGER, articles INTEGER,"
+        " mentions INTEGER, tone REAL, domain_id INTEGER)")
+    row_id = 0
+    for day in _health_days():
+        if day == date(2026, 9, 27):
+            continue
+        for iso1, iso2 in (("A", "B"), ("C", "D"), ("E", "F")):
+            row_id += 1
+            con.execute(
+                "INSERT INTO dda VALUES (?, ?, ?, ?, '001', 1)",
+                (row_id, iso1, iso2, day.isoformat()))
+        jd = day.toordinal() + 1721424
+        for a1, a2 in (("A", "B"), ("C", "D"), ("E", "F"),
+                       ("X", "X"), ("Y", "Y")):
+            con.execute(
+                "INSERT INTO ed_events VALUES (?, ?, ?, '001',"
+                " NULL, NULL, NULL, 1, 1, 1, 0.0, NULL)",
+                (jd, a1, a2))
+    con.commit()
+    con.close()
+
+    out = {}
+    for name, path in (("rollup", rollup), ("dda", dda),
+                       ("mirror", mirror), ("slim", slim)):
+        twin = _to_duckdb(path, tmp_path / f"{name}.duckdb")
+        out[name] = (path, twin)
+    return out
+
+
+_HEALTH_VARS = ("ROLLUP_SQLITE", "ROLLUP_DUCKDB",
+                "PREDICTIVE_SQLITE", "PREDICTIVE_DUCKDB",
+                "DDA_SQLITE", "MIRROR_SQLITE",
+                "EVENT_DETAIL_SQLITE")
+
+
+def test_health_payloads_across_engines_and_sources(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stores = _build_health_stores(tmp_path)
+    monkeypatch.setenv("API_VERSION_MODE", "strict")
+
+    def run(env: dict) -> dict:
+        for var in _HEALTH_VARS:
+            monkeypatch.delenv(var, raising=False)
+        for var, path in env.items():
+            monkeypatch.setenv(var, str(path))
+        client = TestClient(create_app())
+        resp = client.get("/dev/health", params={
+            "as_of": "2026-09-30", "api_version": "1"})
+        assert resp.status_code == 200, resp.text
+        return resp.json()["data"]
+
+    rq, dq = stores["rollup"]
+    rd, dd = stores["dda"]
+    rm, dm = stores["mirror"]
+    rs, ds = stores["slim"]
+
+    classic_sqlite = run({"ROLLUP_SQLITE": rq, "DDA_SQLITE": rd,
+                          "MIRROR_SQLITE": rm})
+    classic_duckdb = run({"ROLLUP_DUCKDB": dq, "DDA_SQLITE": dd,
+                          "MIRROR_SQLITE": dm})
+    assert classic_duckdb == classic_sqlite
+
+    mixed = run({"ROLLUP_DUCKDB": dq, "DDA_SQLITE": rd,
+                 "MIRROR_SQLITE": dm})
+    assert mixed == classic_sqlite
+
+    slim_sqlite = run({"ROLLUP_SQLITE": rq,
+                       "EVENT_DETAIL_SQLITE": rs})
+    slim_duckdb = run({"ROLLUP_DUCKDB": dq,
+                       "EVENT_DETAIL_SQLITE": ds})
+    assert slim_duckdb == slim_sqlite
+
+    # Same underlying data, so the slim-served payload equals
+    # the classic one apart from the provenance source labels.
+    def _sources_blank(data):
+        data = {**data,
+                "provenance": {**data["provenance"],
+                               "dda_source": None,
+                               "events_source": None}}
+        return data
+
+    assert _sources_blank(slim_sqlite) == _sources_blank(
+        classic_sqlite)
+    assert slim_sqlite["provenance"]["dda_source"] == "slim"
+    assert slim_sqlite["provenance"]["events_source"] == "slim"
+    assert classic_sqlite["provenance"]["dda_source"] == "sidecar"
+    assert classic_sqlite["provenance"]["events_source"] == "mirror"
