@@ -231,6 +231,69 @@ def event_detail_path() -> Path | None:
     return Path(raw) if raw else None
 
 
+class MirrorShapeError(RuntimeError):
+    """MIRROR_SQLITE points at a slim event store (Dan, 2026-12-23).
+
+    The mirror variable names the mirror only: a slim store
+    configured there is a misconfiguration, and the resolvers
+    below fail loudly (the app maps this to a 503) instead of
+    serving the wrong shape under the mirror's name. Point
+    EVENT_DETAIL_SQLITE at the slim file instead."""
+
+
+_shape_cache: dict = {}
+
+
+def is_slim_store(path: Path) -> bool:
+    """True when `path` is an Event Detail slim store: it carries
+    the slim tables (_ed_meta, ed_events) and NOT the mirror's
+    gdelt_events_core. Cached on (path, mtime, size). A file that
+    cannot be opened answers False (the caller's own existence /
+    open checks report that failure as before)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key in _shape_cache:
+        return _shape_cache[key]
+    result = False
+    try:
+        from . import db as _db
+        con = _db.connect(path)
+        try:
+            if _db.engine_for(path) == "duckdb":
+                rows = con.execute(
+                    "SELECT table_name FROM information_schema.tables"
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table'").fetchall()
+            tables = {r[0] for r in rows}
+            result = ("_ed_meta" in tables and "ed_events" in tables
+                      and "gdelt_events_core" not in tables)
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — shape probe only
+        result = False
+    _shape_cache[key] = result
+    return result
+
+
+def _checked_mirror() -> Path | None:
+    """mirror_path() with the slim-shape guard (Dan, 2026-12-23):
+    a slim store at MIRROR_SQLITE raises MirrorShapeError."""
+    mirror = mirror_path()
+    if mirror is not None and mirror.exists() and is_slim_store(mirror):
+        raise MirrorShapeError(
+            f"MIRROR_SQLITE points at {mirror}, which is an Event "
+            "Detail slim store, not a poc_base mirror. Point "
+            "EVENT_DETAIL_SQLITE at that file for slim serving and "
+            "leave MIRROR_SQLITE on a real mirror (or unset it).")
+    return mirror
+
+
 def dda_db() -> tuple[Path | None, str, bool]:
     """Resolve the database that serves DDA reads (Dan, 2026-11-30).
 
@@ -283,7 +346,7 @@ def geometry_db() -> tuple[Path | None, str, bool]:
     slim = event_detail_path()
     if slim is not None and slim.exists():
         return slim, "slim", False
-    mirror = mirror_path()
+    mirror = _checked_mirror()
     if mirror is not None:
         return mirror, "mirror", slim is not None
     if slim is not None:

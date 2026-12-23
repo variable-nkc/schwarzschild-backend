@@ -200,7 +200,7 @@ def _event_detail_db() -> tuple[Path | None, str, bool]:
     slim = config.event_detail_path()
     if slim is not None and slim.exists():
         return slim, "slim", False
-    mirror = config.mirror_path()
+    mirror = config._checked_mirror()
     if mirror is not None:
         return mirror, "mirror", slim is not None
     if slim is not None:
@@ -337,6 +337,16 @@ def create_app() -> FastAPI:
             "payload contract version and the endpoints."
         ),
     )
+
+    @app.exception_handler(config.MirrorShapeError)
+    def _mirror_shape_error(request: Request, exc: Exception):
+        """MIRROR_SQLITE holding a slim store is a deployment
+        error: 503 naming the misconfiguration, never a serve
+        of the wrong shape under the mirror's name."""
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+        )
 
     @app.exception_handler(store_format.StoreFormatError)
     def _store_format_error(request: Request, exc: Exception):
@@ -953,7 +963,8 @@ def create_app() -> FastAPI:
                         mirror = config.mirror_path()
                         if mirror is not None \
                                 and mirror != geometry \
-                                and mirror.exists():
+                                and mirror.exists() \
+                                and not config.is_slim_store(mirror):
                             fb_conn = country_store.connect(
                                 mirror)
                             fb_source = "mirror"
