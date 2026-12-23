@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 BOX = "{[[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]}"
 
@@ -56,6 +57,7 @@ def country_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
             " ?, ?, ?)", row)
     con.commit()
     con.close()
+    convert_db(rollup)
 
     mirror = tmp_path / "mirror.sqlite"
     con = sqlite3.connect(mirror)
@@ -311,6 +313,7 @@ def test_fetch_country_aggregates_geometry_fallback(
             " '2026-09-30', ?, ?, ?)", row)
     con.commit()
     con.close()
+    convert_db(rollup)
     bare = tmp_path / "bare.sqlite"
     con = sqlite3.connect(bare)
     con.execute("CREATE TABLE something_else (x INTEGER)")
@@ -428,20 +431,48 @@ def test_country_aggregates_views(country_env: TestClient) -> None:
 
 
 def _predictive_file(tmp_path: Path) -> Path:
+    """A minimal format-v2 predictive store: the summary table
+    (plus the reference tables + store_meta the format gate
+    requires), with exc45_max rows at two as-ofs."""
+    import datetime as _dt
+
+    def jd(iso: str) -> int:
+        return _dt.date.fromisoformat(iso).toordinal() + 1721424
+
     pred = tmp_path / "predictive.sqlite"
     con = sqlite3.connect(pred)
     con.execute(
         "CREATE TABLE dyad_predictive_summary (iso1 TEXT,"
-        " iso2 TEXT, as_of TEXT, exc45_max REAL)")
+        " iso2 TEXT, as_of INTEGER, exc45_max REAL,"
+        " exc45_max_set_id INTEGER, exc45_calm_max REAL,"
+        " vintage INTEGER)")
     for row in (("USA", "CAN", 0.9), ("USA", "MEX", 0.4),
                 ("CAN", "MEX", 0.7)):
         con.execute(
             "INSERT INTO dyad_predictive_summary VALUES"
-            " (?, ?, '2026-09-30', ?)", row)
+            " (?, ?, ?, ?, 1, NULL, 366)",
+            (row[0], row[1], jd("2026-09-30"), row[2]))
     # A row at another as-of must not leak into this slice.
     con.execute(
         "INSERT INTO dyad_predictive_summary VALUES"
-        " ('FRA', 'DEU', '2026-09-23', 0.99)")
+        " ('FRA', 'DEU', ?, 0.99, 1, NULL, 366)",
+        (jd("2026-09-23"),))
+    con.execute(
+        "CREATE TABLE ref_set (id INTEGER PRIMARY KEY,"
+        " name TEXT NOT NULL, k REAL, bar REAL)")
+    con.executemany(
+        "INSERT INTO ref_set VALUES (?, ?, NULL, NULL)",
+        [(1, "escalatory"), (2, "stability"), (3, "instability"),
+         (4, "deescalatory"), (5, "critical_incidents")])
+    con.execute(
+        "CREATE TABLE ref_grade (id INTEGER PRIMARY KEY,"
+        " label TEXT NOT NULL)")
+    con.executemany("INSERT INTO ref_grade VALUES (?, ?)",
+                    [(1, "indicative"), (2, "validated")])
+    con.execute(
+        "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO store_meta VALUES "
+                "('format_version', '2')")
     con.commit()
     con.close()
     return pred
@@ -525,6 +556,7 @@ def test_fetch_country_aggregates_pill_by_dyad(tmp_path: Path) -> None:
             " '2026-09-30', ?, ?, ?)", row)
     con.commit()
     con.close()
+    convert_db(rollup)
     mirror = tmp_path / "mirror.sqlite"
     con = sqlite3.connect(mirror)
     con.execute(

@@ -80,7 +80,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import db, dev_dda_store, poc_pipeline
+from . import db, dev_dda_store, poc_pipeline, store_format
 
 ZERO_REPL = 5e-3
 SUFF_MIN_ASOFS = 10
@@ -150,14 +150,15 @@ def _population(dda_path: Path, rollup_path: Path,
     codes, S_clr = _crosswalk_arrays(crosswalk)
     code_idx = {c: i for i, c in enumerate(codes)}
 
-    suff_clauses = ["label != 'insufficient'"]
-    suff_params: list = []
+    fmt = store_format.rollup_format(rollup_path)
+    suff_clauses = ["label_id != ?"]
+    suff_params: list = [fmt.label_ids["insufficient"]]
     if start is not None:
         suff_clauses.append("as_of >= ?")
-        suff_params.append(start)
+        suff_params.append(store_format.iso_to_jd(start))
     if as_of is not None:
         suff_clauses.append("as_of <= ?")
-        suff_params.append(as_of)
+        suff_params.append(store_format.iso_to_jd(as_of))
     rcon = db.connect(rollup_path)
     try:
         suff = {

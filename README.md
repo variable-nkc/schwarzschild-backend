@@ -105,6 +105,19 @@ record; they were not re-cut. Component flags
 `flag_atypical`) are stored on every row, so a future priority
 change is a relabel, not a rebuild.
 
+### Store format
+
+The rollup and predictive stores are read in **format v2**
+(2026-12-22): labels, directions, sets and grades are integer
+dictionary ids resolved against reference tables inside each
+file (`app/store_format.py`), `as_of` is a Julian-day integer,
+and per-build stamps live in `ref_build_stamp`. Payloads are
+unchanged from v1 serving. A store without
+`store_meta.format_version = 2` is refused with a 503 naming
+the rebuild — the backend never silently misreads an old file;
+rebuild the store with the current pipeline (see the
+data-platform repo's `tools/PIPELINE.md`).
+
 ## Response envelope
 
 **Every** response — success or error — carries this envelope:

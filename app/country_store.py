@@ -94,8 +94,16 @@ import json
 import math
 import sqlite3
 
-from . import db
+from . import db, store_format
+from .config import rollup_path
 from datetime import date, timedelta
+
+
+def _fmt(con) -> store_format.RollupFormat:
+    """The configured rollup file's format dictionaries, loaded
+    from the live connection. Raises StoreFormatError on a
+    non-v2 file."""
+    return store_format.RollupFormat(con, rollup_path())
 
 FLAG_LABELS = ("hot", "drifting", "atypical")
 # Tie-break for the modal label: highest triage priority wins.
@@ -108,7 +116,7 @@ COORD_DECIMALS = 3
 _GEOMETRY_CACHE: dict = {}
 
 _SLICE_SQL = (
-    "SELECT iso1, iso2, v_7d, temperature, label"
+    "SELECT iso1, iso2, v_7d, temperature, label_id"
     " FROM dyad_status_rollup WHERE as_of = ?"
 )
 
@@ -121,14 +129,18 @@ def connect(path) -> db.Connection:
 
 def _latest_as_of(con: sqlite3.Connection,
                   requested: str | None) -> str | None:
+    _fmt(con)  # format gate: a non-v2 rollup refuses loudly here
     if requested is None:
         row = con.execute(
             "SELECT MAX(as_of) AS m FROM dyad_status_rollup").fetchone()
     else:
         row = con.execute(
             "SELECT MAX(as_of) AS m FROM dyad_status_rollup"
-            " WHERE as_of <= ?", (requested,)).fetchone()
-    return row["m"] if row is not None else None
+            " WHERE as_of <= ?",
+            (store_format.iso_to_jd(requested),)).fetchone()
+    if row is None or row["m"] is None:
+        return None
+    return store_format.jd_to_iso(row["m"])
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -329,6 +341,7 @@ def fetch_country_aggregates(
     is given, the fallback's polygons serve instead.
     The payload's geometry_source names the store that
     actually supplied the polygons."""
+    fmt = _fmt(rollup_conn)
     effective = _latest_as_of(rollup_conn, as_of)
     if effective is None:
         return {"status": "no_data", "as_of": None, "prior_as_of": None,
@@ -362,8 +375,9 @@ def fetch_country_aggregates(
             acc[country] = slot
         return slot
 
-    for iso1, iso2, v_7d, _temp, label in rollup_conn.execute(
-            _SLICE_SQL, (effective,)):
+    for iso1, iso2, v_7d, _temp, label_id in rollup_conn.execute(
+            _SLICE_SQL, (store_format.iso_to_jd(effective),)):
+        label = fmt.labels.get(label_id)
         if dyads is not None and (iso1, iso2) not in dyads:
             continue
         vol = float(v_7d) if v_7d is not None else 0.0
@@ -388,7 +402,7 @@ def fetch_country_aggregates(
 
     if prior_as_of is not None:
         for iso1, iso2, v_7d, _temp, _label in rollup_conn.execute(
-                _SLICE_SQL, (prior_as_of,)):
+                _SLICE_SQL, (store_format.iso_to_jd(prior_as_of),)):
             if dyads is not None and (iso1, iso2) not in dyads:
                 continue
             vol = float(v_7d) if v_7d is not None else 0.0

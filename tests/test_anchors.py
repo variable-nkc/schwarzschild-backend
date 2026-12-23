@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 START = date(2025, 6, 1)
 DAYS = 60
@@ -123,6 +124,7 @@ def anchors_env(tmp_path: Path,
                     " (?, ?, ?, ?, ?, ?, ?)", rows)
     con.commit()
     con.close()
+    convert_db(rollup)
 
     tokens = tmp_path / "cameo_tokens.json"
     tokens.write_text(json.dumps(TOKENS), encoding="utf-8")
@@ -256,6 +258,7 @@ def _asof_env(tmp_path: Path,
                     " (?, ?, ?, ?, ?, ?, ?)", rows)
     con.commit()
     con.close()
+    convert_db(rollup)
 
     tokens = tmp_path / "cameo_tokens.json"
     tokens.write_text(json.dumps(TOKENS), encoding="utf-8")

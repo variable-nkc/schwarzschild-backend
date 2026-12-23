@@ -22,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 AS_OFS = ["2026-09-28", "2026-09-29", "2026-09-30"]
 
@@ -55,6 +56,7 @@ def rollup_path(tmp_path: Path) -> Path:
             )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -92,6 +94,7 @@ def _predictive(path: Path, with_calm: bool) -> Path:
         "exc45 REAL, vintage INTEGER, validated INTEGER)")
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 

@@ -31,6 +31,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 START = date(2026, 9, 2)
 END = date(2026, 9, 30)
@@ -72,6 +73,7 @@ def health_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
             )
     con.commit()
     con.close()
+    convert_db(rollup)
 
     dda = tmp_path / "dda.sqlite"
     con = sqlite3.connect(dda)
@@ -268,6 +270,7 @@ def _build_rollup_file(path: Path) -> Path:
             )
     con.commit()
     con.close()
+    convert_db(path)
     return path
 
 
@@ -311,6 +314,7 @@ def _build_slim_file(path: Path) -> Path:
             )
     con.commit()
     con.close()
+    convert_db(path)
     return path
 
 

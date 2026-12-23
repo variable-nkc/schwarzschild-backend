@@ -161,8 +161,16 @@ import statistics
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import db
-from .config import SETS
+from . import db, store_format
+from .config import SETS, rollup_path
+
+
+def _fmt(conn) -> store_format.RollupFormat:
+    """The configured rollup file's format dictionaries, loaded
+    from the live connection (the /lc routes always read the
+    configured rollup; five tiny dictionary reads per call).
+    Raises StoreFormatError on a non-v2 file."""
+    return store_format.RollupFormat(conn, rollup_path())
 
 #: Exact provenance message on every /lc/ envelope.
 LC_PROVENANCE_MESSAGE = "LC DEV ONLY — not part of the v1 contract."
@@ -244,6 +252,7 @@ def _resolve_rollup_as_of(
     conn: sqlite3.Connection, iso1: str, iso2: str, as_of: str | None
 ) -> str | None:
     """Dyad's latest as-of <= requested (or latest overall)."""
+    _fmt(conn)  # format gate: a non-v2 rollup refuses loudly here
     if as_of is None:
         row = conn.execute(
             "SELECT MAX(as_of) AS m FROM dyad_status_rollup "
@@ -254,9 +263,11 @@ def _resolve_rollup_as_of(
         row = conn.execute(
             "SELECT MAX(as_of) AS m FROM dyad_status_rollup "
             "WHERE iso1 = ? AND iso2 = ? AND as_of <= ?",
-            (iso1, iso2, as_of),
+            (iso1, iso2, store_format.iso_to_jd(as_of)),
         ).fetchone()
-    return row["m"] if row and row["m"] is not None else None
+    if row is None or row["m"] is None:
+        return None
+    return store_format.jd_to_iso(row["m"])
 
 
 def _rollup_row(
@@ -265,11 +276,11 @@ def _rollup_row(
     row = conn.execute(
         "SELECT * FROM dyad_status_rollup "
         "WHERE iso1 = ? AND iso2 = ? AND as_of = ?",
-        (iso1, iso2, as_of),
+        (iso1, iso2, store_format.iso_to_jd(as_of)),
     ).fetchone()
     if row is None:
         return None
-    out = dict(row)
+    out = _fmt(conn).decode_row(row)
     for col in FLAGS:
         if col in out and out[col] is not None:
             out[col] = bool(out[col])
@@ -322,20 +333,21 @@ def fetch_lc01(
     cols = {r[1] for r in conn.execute(
         "PRAGMA table_info(dyad_status_rollup)")}
     has_cooling = {"flag_cooling_005", "flag_cooling_010"} <= cols
+    fmt = _fmt(conn)
     rows = conn.execute(
-        "SELECT as_of, label, flag_insufficient, flag_hot, "
+        "SELECT as_of, label_id, flag_insufficient, flag_hot, "
         "flag_drifting, flag_atypical"
         + (", flag_cooling_005, flag_cooling_010" if has_cooling else "")
         + " FROM dyad_status_rollup "
         "WHERE iso1 = ? AND iso2 = ? AND as_of <= ? "
         "ORDER BY as_of DESC LIMIT ?",
-        (iso1, iso2, effective, window),
+        (iso1, iso2, store_format.iso_to_jd(effective), window),
     ).fetchall()
     days = []
     for r in reversed(rows):
         day = {
-            "as_of": r["as_of"],
-            "label": r["label"],
+            "as_of": store_format.jd_to_iso(r["as_of"]),
+            "label": fmt.labels.get(r["label_id"]),
             "flag_insufficient": (
                 bool(r["flag_insufficient"])
                 if r["flag_insufficient"] is not None
@@ -497,12 +509,14 @@ def fetch_lc02(
     # short-term noise (Dan feedback round 1). Insufficient
     # never agrees (Dan 2026-10-30): "insufficient" on either
     # side is a miss, even insufficient-vs-insufficient.
+    fmt = _fmt(conn)
     hist = conn.execute(
         "SELECT as_of, "
-        + ", ".join(f"dir_r7_{s}" for s in SETS)
+        + ", ".join(f"dir_r7_{s}_id" for s in SETS)
         + " FROM dyad_status_rollup WHERE iso1 = ? AND iso2 = ? "
         "AND as_of <= ? ORDER BY as_of DESC LIMIT ?",
-        (iso1, iso2, effective, STABILITY_WINDOW_DAYS),
+        (iso1, iso2, store_format.iso_to_jd(effective),
+         STABILITY_WINDOW_DAYS),
     ).fetchall()
     window_days = len(hist)
     short_history = window_days < STABILITY_WINDOW_DAYS
@@ -513,7 +527,7 @@ def fetch_lc02(
         agree_days = sum(
             1 for h in hist
             if today_dir is not None and today_dir != "insufficient"
-            and h[f"dir_r7_{s}"] == today_dir
+            and fmt.directions.get(h[f"dir_r7_{s}_id"]) == today_dir
         )
         if agree_days >= STABILITY_GREEN_MIN:
             dot = "green"
@@ -1132,15 +1146,16 @@ def fetch_lc08(
             "net": dict(empty_row),
         }
     cols = ", ".join(f"std_r7_{s}" for s in SETS)
+    effective_jd = store_format.iso_to_jd(effective)
     rows = conn.execute(
         f"SELECT as_of, {cols} FROM dyad_status_rollup "
         "WHERE iso1 = ? AND iso2 = ? AND as_of <= ? "
         "ORDER BY as_of DESC LIMIT ?",
-        (iso1, iso2, effective, LC08_WINDOW_DAYS),
+        (iso1, iso2, effective_jd, LC08_WINDOW_DAYS),
     ).fetchall()
     rows = list(reversed(rows))
     effective_row = next(
-        (r for r in rows if r["as_of"] == effective), None
+        (r for r in rows if r["as_of"] == effective_jd), None
     )
     per_set = {}
     for s in SETS:
@@ -1163,7 +1178,7 @@ def fetch_lc08(
             stds[0] + stds[2] + stds[4] - stds[1] - stds[3]
         )
         net_values.append(value)
-        if r["as_of"] == effective:
+        if r["as_of"] == effective_jd:
             net_last_week = value
     return {
         "dyad": f"{iso1}_{iso2}",
@@ -1282,6 +1297,8 @@ def fetch_lc09(
     _eff_date = effective if isinstance(effective, date) \
         else date.fromisoformat(str(effective))
     _window_start = (_eff_date - timedelta(days=45)).isoformat()
+    _eff_jd = store_format.iso_to_jd(_eff_date.isoformat())
+    _window_start_jd = store_format.iso_to_jd(_window_start)
     peer_rows = conn.execute(
         # INDEXED BY is load-bearing, not cosmetic: without
         # it the planner picks idx_rollup_asof_label (as_of=?)
@@ -1294,7 +1311,7 @@ def fetch_lc09(
         "FROM dyad_status_rollup" + _indexed_by + " "
         "WHERE iso1 = ? AND iso2 != ? "
         "AND as_of = ?",
-        (iso1, iso2, effective),
+        (iso1, iso2, _eff_jd),
     ).fetchall()
     focal_row = _rollup_row(conn, iso1, iso2, effective)
     focal_temp = (
@@ -1325,7 +1342,7 @@ def fetch_lc09(
         + _indexed_by + " "
         "WHERE iso1 = ? AND as_of < ? AND as_of >= ? "
         "ORDER BY as_of DESC",
-        (iso1, effective, _window_start),
+        (iso1, _eff_jd, _window_start_jd),
     ):
         key = (r["iso1"], r["iso2"])
         if key not in wanted:

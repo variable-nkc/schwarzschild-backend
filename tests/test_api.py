@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 SETS = (
     "escalatory",
@@ -187,6 +188,7 @@ def db_path(tmp_path: Path) -> Path:
         )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 

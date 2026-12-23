@@ -26,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 from app.store import _support_at
 
 AS_OFS = ["2026-09-28", "2026-09-29", "2026-09-30"]
@@ -82,6 +83,7 @@ def rollup_path(tmp_path: Path) -> Path:
             )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -92,36 +94,37 @@ def predictive_path_fixture(tmp_path: Path) -> Path:
     conn.execute(
         "CREATE TABLE dyad_predictive_summary "
         "(iso1 TEXT, iso2 TEXT, as_of TEXT, exc45_max REAL, "
-        "exc45_max_set TEXT)"
+        "exc45_max_set TEXT, exc45_calm_max REAL)"
     )
     conn.execute(
         'CREATE TABLE dyad_set_predictive '
         '(iso1 TEXT, iso2 TEXT, as_of TEXT, "set" TEXT, mu REAL, '
         "phi_current REAL, phi_adopted REAL, k REAL, bar REAL, "
-        "exc45 REAL, vintage INTEGER, validated INTEGER)"
+        "exc45 REAL, vintage INTEGER, validated INTEGER, grade TEXT)"
     )
     # AAA_BBB has a pill (driving set escalatory) at every as-of;
     # CCC_DDD deliberately has no summary row (served but sparse).
     for as_of in AS_OFS:
         conn.execute(
             "INSERT INTO dyad_predictive_summary VALUES "
-            "('AAA', 'BBB', ?, 0.9984, 'escalatory')",
+            "('AAA', 'BBB', ?, 0.9984, 'escalatory', NULL)",
             (as_of,),
         )
         conn.execute(
             "INSERT INTO dyad_set_predictive VALUES "
             "('AAA', 'BBB', ?, 'escalatory', 0.5595, 12.0, 12.956, "
-            "5.1245, 0.1868, 0.9984, 380, 1)",
+            "5.1245, 0.1868, 0.9984, 380, 1, 'validated')",
             (as_of,),
         )
         conn.execute(
             "INSERT INTO dyad_set_predictive VALUES "
             "('AAA', 'BBB', ?, 'instability', 0.2642, 10.0, "
-            "10.249, 5.1245, 0.4363, 0.1108, 380, 1)",
+            "10.249, 5.1245, 0.4363, 0.1108, 380, 1, 'validated')",
             (as_of,),
         )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -138,6 +141,7 @@ def dda_path_fixture(tmp_path: Path) -> Path:
                      (i, *row))
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 

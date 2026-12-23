@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 AS_OF = "2026-09-30"
 
@@ -81,6 +82,7 @@ def _build_db(path: Path, with_cooling: bool) -> Path:
         )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 

@@ -25,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import config, db
+from v2_fixture import convert_db
 from app.main import create_app
 
 duckdb = pytest.importorskip("duckdb")
@@ -189,6 +190,8 @@ def _to_duckdb(src: Path, dst: Path) -> Path:
 def stores(tmp_path: Path):
     rollup_sq = _build_rollup(tmp_path / "rollup_poc_base.sqlite")
     pred_sq = _build_predictive(tmp_path / "rollup_predictive.sqlite")
+    convert_db(rollup_sq)
+    convert_db(pred_sq)
     rollup_dk = _to_duckdb(rollup_sq, tmp_path / "rollup_poc_base.duckdb")
     pred_dk = _to_duckdb(pred_sq, tmp_path / "rollup_predictive.duckdb")
     return (rollup_sq, pred_sq), (rollup_dk, pred_dk)
@@ -208,22 +211,21 @@ def test_duckdb_row_surface(stores) -> None:
         row = conn.execute(
             "SELECT iso1, temperature FROM dyad_status_rollup "
             "WHERE iso2 = ? AND as_of = ?",
-            ("IRN", "2026-09-30")).fetchone()
+            ("IRN", 2461313)).fetchone()
         assert row["iso1"] == "USA"
         assert row[1] == 0.6
         assert dict(row) == {"iso1": "USA", "temperature": 0.6}
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(dyad_status_rollup)")}
-        assert {"iso1", "temperature", "label"} <= cols
+        assert {"iso1", "temperature", "label_id"} <= cols
         rows = conn.execute(
             "SELECT as_of FROM dyad_status_rollup "
             "WHERE iso1 = 'USA' AND iso2 = 'IRN' ORDER BY as_of"
         ).fetchall()
-        assert [r[0] for r in rows] == [
-            "2026-09-28", "2026-09-29", "2026-09-30"]
+        assert [r[0] for r in rows] == [2461311, 2461312, 2461313]
         # Direct cursor iteration, as anchors.py uses it.
         seen = [r[0] for r in conn.execute(
-            "SELECT DISTINCT label FROM dyad_status_rollup")]
+            "SELECT DISTINCT label FROM ref_label")]
         assert "hot" in seen
 
 
@@ -450,6 +452,7 @@ def _build_health_stores(tmp_path: Path) -> dict:
     con.commit()
     con.close()
 
+    convert_db(rollup)
     out = {}
     for name, path in (("rollup", rollup), ("dda", dda),
                        ("mirror", mirror), ("slim", slim)):

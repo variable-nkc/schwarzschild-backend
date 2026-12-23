@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 LC_MSG = "LC DEV ONLY — not part of the v1 contract."
 DATA_REASON = (
@@ -106,6 +107,7 @@ def lc_env(tmp_path, monkeypatch):
     )
     con.commit()
     con.close()
+    convert_db(db)
 
     dda = tmp_path / "dda.sqlite"
     con = sqlite3.connect(dda)
@@ -390,6 +392,7 @@ def _stability_rollup(tmp_path, dyad_days):
                 f"({', '.join('?' * len(vals))})", vals)
     con.commit()
     con.close()
+    convert_db(db)
     return db
 
 
@@ -595,6 +598,7 @@ def _lc08_rollup(tmp_path, dyad_days):
                 f"({', '.join('?' * len(vals))})", vals)
     con.commit()
     con.close()
+    convert_db(db)
     return db
 
 
@@ -717,6 +721,7 @@ def _lc09_rollup(tmp_path):
                 f"({', '.join('?' * len(vals))})", vals)
     con.commit()
     con.close()
+    convert_db(db)
     return db
 
 

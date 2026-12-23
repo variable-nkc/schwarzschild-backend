@@ -15,7 +15,7 @@ import datetime
 import sqlite3
 from pathlib import Path
 
-from . import db
+from . import db, store_format
 from .config import (
     BOOLEAN_COLUMNS,
     LABEL_PRIORITY,
@@ -34,15 +34,19 @@ def _connect(path: Path) -> db.Connection:
     return db.connect(path)
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict:
+def _row_to_dict(row: sqlite3.Row,
+                 fmt: store_format.RollupFormat) -> dict:
     """Convert a sqlite Row to a JSON-ready dict.
 
-    The only transformation is INTEGER 0/1 -> bool for the known
-    boolean columns (see config.BOOLEAN_COLUMNS). Everything else is
-    returned exactly as stored, so a dyad-status response is the full
-    rollup row, not a reduced projection.
+    The row is first decoded from the format-v2 on-disk shape
+    (ids -> labels, Julian as_of -> ISO text, build stamp columns
+    restored; see app.store_format), then INTEGER 0/1 -> bool for
+    the known boolean columns (see config.BOOLEAN_COLUMNS).
+    Everything else is returned exactly as stored, so a
+    dyad-status response is the full rollup row, not a reduced
+    projection — and the payload is the v1 shape, unchanged.
     """
-    out = dict(row)
+    out = fmt.decode_row(row)
     for col in BOOLEAN_COLUMNS:
         if col in out and out[col] is not None:
             out[col] = bool(out[col])
@@ -61,32 +65,36 @@ def _attach_predictive(rows: list[dict],
     unique index. Legacy ``max_exc45`` / ``max_exc45_set`` are
     never modified — both are served during the transition.
 
-    D18 files also carry ``exc45_calm_max`` on the summary (max
-    over stability/deescalatory, NULL when neither emitted);
-    when the column exists it is attached under the same key
-    (None when the dyad has no summary row). Older summary
-    tables without the column leave the key absent entirely,
-    so a caller can tell "pre-D18 file" from "no calming row".
+    The summary also carries ``exc45_calm_max`` (max over
+    stability/deescalatory, NULL when neither emitted) on
+    D18-generation files; it is attached under the same key
+    (None when the dyad has no summary row). The key stays
+    absent on a summary without the column — the v1
+    degradation, kept because the column predates format v2
+    and a hand-built v2 file may lack it.
 
     The predictive DB is optional. When PREDICTIVE_SQLITE is unset
     or the file is missing, rows are returned untouched (no
     ``exc45_max`` key at all), so a caller can distinguish "not
     served" from "served, but this dyad has no validated-set row
-    at this as-of" (key present, value None).
+    at this as-of" (key present, value None). A predictive file
+    that is not format v2 raises StoreFormatError (loud, like
+    the rollup) rather than degrading silently.
     """
     if not rows:
         return rows
     pp = predictive_path()
     if pp is None or not pp.exists():
         return rows
+    fmt = store_format.predictive_format(pp)
     with _connect(pp) as conn:
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(dyad_predictive_summary)")}
         has_calm = "exc45_calm_max" in cols
-        sel = ("SELECT as_of, exc45_max, exc45_max_set"
+        sel = ("SELECT as_of, exc45_max, exc45_max_set_id"
                + (", exc45_calm_max" if has_calm else "")
                + " FROM dyad_predictive_summary "
-                 "WHERE iso1 = ? AND iso2 = ?")
+               "WHERE iso1 = ? AND iso2 = ?")
         # One query per dyad, matched in Python — the
         # summary's unique index is (iso1, iso2, as_of),
         # so as_of keys the dyad's hits unambiguously.
@@ -98,13 +106,15 @@ def _attach_predictive(rows: list[dict],
             key = (row["iso1"], row["iso2"])
             if key not in by_dyad:
                 by_dyad[key] = {
-                    r["as_of"]: r
+                    store_format.jd_to_iso(r["as_of"]): r
                     for r in conn.execute(sel, key)}
         for row in rows:
             hit = by_dyad[(row["iso1"], row["iso2"])].get(
                 row["as_of"])
             row["exc45_max"] = hit["exc45_max"] if hit else None
-            row["exc45_max_set"] = hit["exc45_max_set"] if hit else None
+            row["exc45_max_set"] = (
+                fmt.set_names.get(hit["exc45_max_set_id"])
+                if hit else None)
             if has_calm:
                 row["exc45_calm_max"] = (
                     hit["exc45_calm_max"] if hit else None)
@@ -339,22 +349,20 @@ def fetch_predictive_sets(iso1: str, iso2: str,
 
     Reads ``dyad_set_predictive`` — the predictive build's per-set
     rows (mu, phi_adopted, bar, exc45 per as-of) — grouped by set,
-    as-of ascending. Since the D16 build extension the table
-    carries all five sets, each stamped ``validated`` (1 for the
-    swept escalatory/instability pair, 0 for the context-grade
-    sets); pre-D16 files have no such column, and the tier is
-    then derived from the set name (the validated pair is exactly
-    escalatory + instability in every generation). Powers the
-    Vet predictive figures and Dig's per-set panel; the interval
-    quantiles are derived client-side from mu / phi_adopted.
+    as-of ascending. The table carries all five sets, each stamped
+    ``validated`` (D17: all five validated-grade) and a per-row
+    ``grade`` ('validated' / 'indicative' — the row's domain
+    grade, spec section 12.3). Format v2 stores set_id + a
+    Julian as_of and keeps bar on the file's ref_set; the query
+    joins the reference tables so the payload shape is exactly
+    the v1 shape. Powers the Vet predictive figures and Dig's
+    per-set panel; the interval quantiles are derived
+    client-side from mu / phi_adopted.
     When the DDA pair is configured, each row additionally
     carries the support keys and ``realized_45d`` — the realized
     outcome statistic (the pooled S0m evaluated at as_of + 45d,
     the quantity the D17 sweep scored coverage against), None
-    until that horizon has elapsed. D19 builds additionally
-    carry a per-row ``grade`` ('validated' / 'indicative' —
-    the row's domain grade, spec section 12.3); the key is
-    present only when the served file has the column.
+    until that horizon has elapsed.
     ``basic=True`` returns the rows without the support /
     realized annotations (the bulk quick load's form).
 
@@ -363,41 +371,41 @@ def fetch_predictive_sets(iso1: str, iso2: str,
     None so the caller omits the payload key entirely ("not
     served"); when the build is served but the dyad has no
     per-set rows, returns {} ("served, empty for this dyad").
+    A non-v2 predictive file raises StoreFormatError.
     """
     pp = predictive_path()
     if pp is None or not pp.exists():
         return None
+    store_format.predictive_format(pp)  # format gate (cached)
     out: dict[str, list[dict]] = {}
     with _connect(pp) as conn:
-        cols = {r["name"] for r in conn.execute(
-            "PRAGMA table_info(dyad_set_predictive)")}
-        has_validated = "validated" in cols
-        has_grade = "grade" in cols
         rows = conn.execute(
-            'SELECT as_of, "set", mu, phi_adopted, bar, exc45'
-            + (", validated" if has_validated else "")
-            + (", grade" if has_grade else "")
-            + " FROM dyad_set_predictive "
-            "WHERE iso1 = ? AND iso2 = ? "
-            'ORDER BY "set", as_of',
+            "SELECT p.as_of AS as_of, s.name AS set_name, p.mu, "
+            "p.phi_adopted, s.bar AS bar, p.exc45, p.validated, "
+            "g.label AS grade "
+            "FROM dyad_set_predictive p "
+            "JOIN ref_set s ON s.id = p.set_id "
+            "LEFT JOIN ref_grade g ON g.id = p.grade_id "
+            "WHERE p.iso1 = ? AND p.iso2 = ? "
+            "ORDER BY s.name, p.as_of",
             (iso1, iso2),
         ).fetchall()
     for r in rows:
-        if has_validated:
-            validated = bool(r["validated"])
-        else:
-            validated = r["set"] in ("escalatory", "instability")
         row = {
-            "as_of": r["as_of"],
+            "as_of": store_format.jd_to_iso(r["as_of"]),
             "mu": r["mu"],
             "phi_adopted": r["phi_adopted"],
             "bar": r["bar"],
             "exc45": r["exc45"],
-            "validated": validated,
+            "validated": bool(r["validated"]),
         }
-        if has_grade:
+        # The grade key is present only when the row carries
+        # one — the v1 key-absence contract for pre-D19 files,
+        # kept via a NULL grade_id (producer v2 files always
+        # carry a grade).
+        if r["grade"] is not None:
             row["grade"] = r["grade"]
-        out.setdefault(r["set"], []).append(row)
+        out.setdefault(r["set_name"], []).append(row)
     if basic:
         # Basic form (the /pcs-series bulk quick load):
         # the predictive rows themselves, without the
@@ -444,10 +452,14 @@ def fetch_provenance(path: Path) -> tuple | None:
     rows; v1 takes the first row rather than scanning the table.
     Returns None when the table is empty.
     """
+    store_format.rollup_format(path)  # format gate (cached)
     with _connect(path) as conn:
         row = conn.execute(
-            "SELECT build_id, vintage, computed_at "
-            "FROM dyad_status_rollup LIMIT 1"
+            "SELECT s.build_id AS build_id, r.vintage AS vintage, "
+            "s.computed_at AS computed_at "
+            "FROM dyad_status_rollup r "
+            "JOIN ref_build_stamp s ON s.id = r.build_stamp_id "
+            "LIMIT 1"
         ).fetchone()
     if row is None:
         return None
@@ -461,6 +473,7 @@ def fetch_dyad(
 
     With no as_of, the dyad's latest as-of is used.
     """
+    fmt = store_format.rollup_format(path)
     with _connect(path) as conn:
         if as_of is None:
             row = conn.execute(
@@ -473,11 +486,11 @@ def fetch_dyad(
             row = conn.execute(
                 "SELECT * FROM dyad_status_rollup "
                 "WHERE iso1 = ? AND iso2 = ? AND as_of = ?",
-                (iso1, iso2, as_of),
+                (iso1, iso2, store_format.iso_to_jd(as_of)),
             ).fetchone()
     if row is None:
         return None
-    return _attach_predictive([_row_to_dict(row)])[0]
+    return _attach_predictive([_row_to_dict(row, fmt)])[0]
 
 
 def fetch_dyads(
@@ -510,6 +523,8 @@ def fetch_dyads(
     # two dyads on a cold page cache vs ~0.1 s here
     # (2026-11-19). Chunked at 250 branches per statement
     # (SQLITE_MAX_COMPOUND_SELECT is 500 by default).
+    fmt = store_format.rollup_format(path)
+    effective_jd = store_format.iso_to_jd(effective)
     rows: list = []
     with _connect(path) as conn:
         for start in range(0, len(pairs), 250):
@@ -520,10 +535,10 @@ def fetch_dyads(
                 for _ in chunk)
             params: list = []
             for a, b in chunk:
-                params += [a, b, effective]
+                params += [a, b, effective_jd]
             rows += conn.execute(sql, params).fetchall()
     by_code = {
-        f"{r['iso1']}_{r['iso2']}": _row_to_dict(r) for r in rows}
+        f"{r['iso1']}_{r['iso2']}": _row_to_dict(r, fmt) for r in rows}
     ordered = [by_code[c] for c in wanted if c in by_code]
     missing = [c for c in wanted if c not in by_code]
     return effective, _attach_predictive(ordered), missing
@@ -531,11 +546,14 @@ def fetch_dyads(
 
 def latest_as_of(path: Path) -> str | None:
     """Return the latest as_of in the rollup, or None when empty."""
+    store_format.rollup_format(path)  # format gate (cached)
     with _connect(path) as conn:
         row = conn.execute(
             "SELECT MAX(as_of) AS m FROM dyad_status_rollup"
         ).fetchone()
-    return row["m"] if row is not None else None
+    if row is None or row["m"] is None:
+        return None
+    return store_format.jd_to_iso(row["m"])
 
 
 def _watchlist_scan_keys(
@@ -543,6 +561,7 @@ def _watchlist_scan_keys(
     effective: str,
     wanted: list[str],
     limit: int,
+    fmt: store_format.RollupFormat,
 ) -> list[tuple[str, str]]:
     """Step 1 of the two-step watchlist: collect (iso1, iso2) keys in
     final (label-priority, iso1, iso2) order via an iso-ordered scan.
@@ -572,18 +591,20 @@ def _watchlist_scan_keys(
     """
     buckets: dict[str, list[tuple[str, str]]] = {lab: [] for lab in wanted}
     first = wanted[0]
+    effective_jd = store_format.iso_to_jd(effective)
     cur = conn.execute(
         "SELECT rowid, iso1, iso2, as_of FROM dyad_status_rollup "
         "ORDER BY iso1, iso2, as_of"
     )
     for rowid, iso1, iso2, as_of in cur:
-        if as_of != effective:
+        if as_of != effective_jd:
             continue
         lab_row = conn.execute(
-            "SELECT label FROM dyad_status_rollup WHERE rowid = ?",
+            "SELECT label_id FROM dyad_status_rollup WHERE rowid = ?",
             (rowid,),
         ).fetchone()
-        lab = lab_row[0] if lab_row is not None else None
+        lab = fmt.labels.get(lab_row[0]) if lab_row is not None \
+            else None
         if lab not in buckets:
             continue
         buckets[lab].append((iso1, iso2))
@@ -601,18 +622,20 @@ def _fetch_rows_by_keys(
     conn: sqlite3.Connection,
     keys: list[tuple[str, str]],
     effective: str,
+    fmt: store_format.RollupFormat,
 ) -> list[dict]:
     """Step 2 of the two-step watchlist: full rows for ``keys``, in
     key order, via point lookups on ``idx_rollup_dyad``."""
     rows = []
+    effective_jd = store_format.iso_to_jd(effective)
     for iso1, iso2 in keys:
         row = conn.execute(
             "SELECT * FROM dyad_status_rollup "
             "WHERE iso1 = ? AND iso2 = ? AND as_of = ?",
-            (iso1, iso2, effective),
+            (iso1, iso2, effective_jd),
         ).fetchone()
         if row is not None:
-            rows.append(_row_to_dict(row))
+            rows.append(_row_to_dict(row, fmt))
     return rows
 
 
@@ -621,25 +644,27 @@ def _fetch_watchlist_sorted(
     effective: str,
     labels: list[str] | None,
     limit: int,
+    fmt: store_format.RollupFormat,
 ) -> list[dict]:
     """The original single-query watchlist (kept for the
     non-insufficient path, where it is already fast: 2.8s measured
     for the 627-row filtered view at 2026-09-30)."""
     case = " ".join(
-        f"WHEN '{label}' THEN {i}" for i, label in enumerate(LABEL_PRIORITY)
+        f"WHEN {fmt.label_ids[label]} THEN {i}"
+        for i, label in enumerate(LABEL_PRIORITY)
     )
     sql = (
         "SELECT * FROM dyad_status_rollup WHERE as_of = ? "
-        + ("AND label IN (%s) " % ",".join("?" * len(labels)) if labels else "")
-        + f"ORDER BY CASE label {case} ELSE {len(LABEL_PRIORITY)} END, "
+        + ("AND label_id IN (%s) " % ",".join("?" * len(labels)) if labels else "")
+        + f"ORDER BY CASE label_id {case} ELSE {len(LABEL_PRIORITY)} END, "
         + "iso1, iso2 LIMIT ?"
     )
-    params: list = [effective]
+    params: list = [store_format.iso_to_jd(effective)]
     if labels:
-        params.extend(labels)
+        params.extend(fmt.label_ids[lab] for lab in labels)
     params.append(limit)
     rows = conn.execute(sql, params).fetchall()
-    return [_row_to_dict(r) for r in rows]
+    return [_row_to_dict(r, fmt) for r in rows]
 
 
 def fetch_watchlist(
@@ -672,14 +697,16 @@ def fetch_watchlist(
     effective = as_of if as_of is not None else latest_as_of(path)
     if effective is None:
         return None, []
+    fmt = store_format.rollup_format(path)
     wanted = [lab for lab in LABEL_PRIORITY if not labels or lab in labels]
     with _connect(path) as conn:
         if "insufficient" in wanted:
-            keys = _watchlist_scan_keys(conn, effective, wanted, limit)
+            keys = _watchlist_scan_keys(conn, effective, wanted,
+                                        limit, fmt)
             return effective, _attach_predictive(
-                _fetch_rows_by_keys(conn, keys, effective))
+                _fetch_rows_by_keys(conn, keys, effective, fmt))
         return effective, _attach_predictive(_fetch_watchlist_sorted(
-            conn, effective, labels, limit))
+            conn, effective, labels, limit, fmt))
 
 
 def fetch_history(path: Path, iso1: str, iso2: str,
@@ -689,13 +716,14 @@ def fetch_history(path: Path, iso1: str, iso2: str,
     ``basic`` skips the DDA support annotation (see
     _attach_predictive); the rollup fields and the
     predictive-summary attach are unchanged."""
+    fmt = store_format.rollup_format(path)
     with _connect(path) as conn:
         rows = conn.execute(
             "SELECT * FROM dyad_status_rollup "
             "WHERE iso1 = ? AND iso2 = ? ORDER BY as_of ASC",
             (iso1, iso2),
         ).fetchall()
-    return _attach_predictive([_row_to_dict(r) for r in rows],
+    return _attach_predictive([_row_to_dict(r, fmt) for r in rows],
                               with_support=not basic)
 
 
@@ -814,14 +842,16 @@ def fetch_census(
     total = 0
     if effective is None:
         return None, counts, total
+    fmt = store_format.rollup_format(path)
     with _connect(path) as conn:
         rows = conn.execute(
-            "SELECT label, COUNT(*) FROM dyad_status_rollup "
-            "WHERE as_of = ? GROUP BY label",
-            (effective,),
+            "SELECT label_id, COUNT(*) FROM dyad_status_rollup "
+            "WHERE as_of = ? GROUP BY label_id",
+            (store_format.iso_to_jd(effective),),
         ).fetchall()
-    for label, n in rows:
+    for label_id, n in rows:
         total += int(n)
+        label = fmt.labels.get(label_id)
         if label in counts:
             counts[label] = int(n)
     return effective, counts, total
@@ -854,6 +884,7 @@ def fetch_census_cooling(
     atypical) binary order; its ``n`` sums to the sufficient
     total at the as-of.
     """
+    fmt = store_format.rollup_format(path)
     with _connect(path) as conn:
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(dyad_status_rollup)")}
@@ -871,12 +902,13 @@ def fetch_census_cooling(
         }
         if effective is not None:
             rows = conn.execute(
-                "SELECT label, flag_hot, flag_drifting, "
+                "SELECT label_id, flag_hot, flag_drifting, "
                 "flag_atypical, flag_cooling_005, flag_cooling_010 "
                 "FROM dyad_status_rollup WHERE as_of = ?",
-                (effective,),
+                (store_format.iso_to_jd(effective),),
             ).fetchall()
-            for label, f_hot, f_drift, f_atyp, c005, c010 in rows:
+            for label_id, f_hot, f_drift, f_atyp, c005, c010 in rows:
+                label = fmt.labels.get(label_id)
                 if label not in labels:
                     continue
                 entry = labels[label]
@@ -915,13 +947,16 @@ def fetch_census_series(path: Path) -> list[dict]:
     (as_of, label) index and runs in ~2s against the 7M-row
     September rollup on the dev VM.
     """
+    fmt = store_format.rollup_format(path)
     with _connect(path) as conn:
         rows = conn.execute(
-            "SELECT as_of, label, COUNT(*) FROM dyad_status_rollup "
-            "GROUP BY as_of, label ORDER BY as_of"
+            "SELECT as_of, label_id, COUNT(*) FROM dyad_status_rollup "
+            "GROUP BY as_of, label_id ORDER BY as_of"
         ).fetchall()
     by_as_of: dict[str, dict[str, int]] = {}
-    for as_of, label, n in rows:
+    for as_of_jd, label_id, n in rows:
+        as_of = store_format.jd_to_iso(as_of_jd)
+        label = fmt.labels.get(label_id)
         entry = by_as_of.setdefault(
             as_of, {label: 0 for label in LABEL_PRIORITY}
         )

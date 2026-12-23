@@ -70,7 +70,7 @@ from pathlib import Path
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from . import config, db, store
+from . import config, db, store, store_format
 from .config import API_VERSION, LABEL_PRIORITY
 from .models import ApiResponse, Provenance, VersionWarning
 from .versioning import check_version
@@ -108,7 +108,7 @@ def _provenance() -> tuple[Provenance, object]:
         )
     try:
         prov = store.fetch_provenance(path)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, store_format.StoreFormatError) as exc:
         return (
             Provenance(
                 source=src,
@@ -295,10 +295,13 @@ def _load_pill_by_dyad(as_of: str) -> dict | None:
 
     Mirrors store._attach_predictive's access pattern
     (PREDICTIVE_SQLITE via config.predictive_path, read-only
-    connection, PRAGMA column check). The predictive DB is
-    optional: unset, missing, or lacking the summary table /
-    exc45_max column all degrade to None — the country fold
-    then emits pill_p60 nulls and the endpoint still serves.
+    connection). The predictive DB is optional: unset, missing,
+    or not a predictive store at all (no summary table — e.g.
+    a bare file) degrades to None — the country fold then
+    emits pill_p60 nulls and the endpoint still serves. A file
+    that IS a predictive store but in the old format does NOT
+    degrade: it raises StoreFormatError (the loud format
+    rule), which the app maps to a 503.
     """
     from .config import predictive_path
 
@@ -308,14 +311,16 @@ def _load_pill_by_dyad(as_of: str) -> dict | None:
     try:
         conn = db.connect(pp)
         try:
-            cols = {r[1] for r in conn.execute(
-                "PRAGMA table_info(dyad_predictive_summary)")}
-            if "exc45_max" not in cols:
+            has_summary = bool(conn.execute(
+                "PRAGMA table_info(dyad_predictive_summary)"
+            ).fetchall())
+            if not has_summary:
                 return None
+            store_format.predictive_format(pp)  # format gate
             return {(r[0], r[1]): r[2] for r in conn.execute(
                 "SELECT iso1, iso2, exc45_max"
                 " FROM dyad_predictive_summary WHERE as_of = ?",
-                (as_of,))}
+                (store_format.iso_to_jd(as_of),))}
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ValueError):
@@ -332,6 +337,16 @@ def create_app() -> FastAPI:
             "payload contract version and the endpoints."
         ),
     )
+
+    @app.exception_handler(store_format.StoreFormatError)
+    def _store_format_error(request: Request, exc: Exception):
+        """A rollup/predictive file in the wrong on-disk format
+        is a deployment error, not a data answer: 503 with the
+        rebuild instruction, never a silent misread."""
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+        )
 
     @app.get("/health")
     def health() -> dict:
@@ -1520,7 +1535,13 @@ def create_app() -> FastAPI:
                         rconn, iso1, iso2, as_of)
                 finally:
                     rconn.close()
-            except sqlite3.Error:
+            except (sqlite3.Error, store_format.StoreFormatError):
+                # LC-07's data is the DDA pair's, not the
+                # rollup's — the rollup only pins the effective
+                # date, and this route's standing contract is
+                # to fall back when it is unusable (a wrong-
+                # format rollup included; every rollup-serving
+                # endpoint still refuses it loudly).
                 effective = None
         call_as_of = effective if effective is not None else as_of
         try:
@@ -1560,7 +1581,8 @@ def create_app() -> FastAPI:
                 "LC DEV ONLY — no usable DDA sidecar: set DDA_SQLITE "
                 "and DDA_SIMPLEXES_JSON (simplex list).",
             )
-        # Same effective-as-of discipline as LC-07 (flag 3).
+        # Same effective-as-of discipline as LC-07 (flag 3),
+        # including its fallback on an unusable rollup.
         effective = None
         rollup_path = config.rollup_path()
         if rollup_path is not None and rollup_path.exists():
@@ -1571,7 +1593,7 @@ def create_app() -> FastAPI:
                         rconn, iso1, iso2, as_of)
                 finally:
                     rconn.close()
-            except sqlite3.Error:
+            except (sqlite3.Error, store_format.StoreFormatError):
                 effective = None
         call_as_of = effective if effective is not None else as_of
         try:

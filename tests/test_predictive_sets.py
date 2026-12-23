@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 AS_OFS = ["2026-09-28", "2026-09-29", "2026-09-30"]
 
@@ -62,6 +63,7 @@ def rollup_path(tmp_path: Path) -> Path:
         )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -95,6 +97,7 @@ def predictive_path_fixture(tmp_path: Path) -> Path:
             )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -129,8 +132,9 @@ def test_predictive_sets_served_grouped_and_sorted(
         "as_of": "2026-09-30", "mu": 0.5595, "phi_adopted": 12.956,
         "bar": 0.1868, "exc45": 0.9984, "validated": True,
     }
-    # The fixture table has no `validated` column (pre-D16 file):
-    # the tier is derived from the set name.
+    # The fixture table has no `validated` column (pre-D16
+    # shape): the v2 fixture conversion fills validated with
+    # the v1 derivation (tier from the set name).
     assert sets["instability"][-1]["validated"] is True
     # The summary attach rides the same response, untouched.
     assert data["rows"][-1]["exc45_max"] == 0.9984
@@ -181,6 +185,7 @@ def test_predictive_sets_tier_from_validated_column(
         )
     conn.commit()
     conn.close()
+    convert_db(path)
     monkeypatch.setenv("PREDICTIVE_SQLITE", str(path))
     resp = client.get("/pcs-series",
                       params={"iso1": "AAA", "iso2": "BBB"})
@@ -210,6 +215,7 @@ def test_predictive_sets_empty_for_unknown_dyad(
     )
     conn.commit()
     conn.close()
+    convert_db(empty)
     monkeypatch.setenv("PREDICTIVE_SQLITE", str(empty))
     resp = client.get("/pcs-series",
                       params={"iso1": "AAA", "iso2": "BBB"})

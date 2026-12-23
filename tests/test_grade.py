@@ -22,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 
 AS_OFS = ["2026-09-29", "2026-09-30"]
 
@@ -54,6 +55,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             _rollup_row("AAA", "BBB", as_of))
     conn.commit()
     conn.close()
+    convert_db(path)
     monkeypatch.setenv("ROLLUP_SQLITE", str(path))
     monkeypatch.setenv("API_VERSION_MODE", "strict")
     monkeypatch.delenv("DDA_SQLITE", raising=False)
@@ -89,6 +91,7 @@ def _predictive(tmp_path: Path, with_grade: bool) -> Path:
         "exc45_max_set TEXT, exc45_calm_max REAL, vintage INTEGER)")
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 

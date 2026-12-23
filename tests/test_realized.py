@@ -23,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from v2_fixture import convert_db
 from app.store import _realized_at
 
 ROLLUP_COLUMNS = [
@@ -83,6 +84,7 @@ def rollup_path(tmp_path: Path) -> Path:
             )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -112,6 +114,7 @@ def predictive_path_fixture(tmp_path: Path) -> Path:
                 )
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 
@@ -128,6 +131,7 @@ def dda_path_fixture(tmp_path: Path) -> Path:
                      (i, *row))
     conn.commit()
     conn.close()
+    convert_db(path)
     return path
 
 

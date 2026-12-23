@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 from app import config
 from app.main import create_app
+from v2_fixture import convert_db
 
 # The test_dev_dda row shape: AAA_BBB on 2026-09-28 and
 # 2026-09-30 (09-29 a gap day), code 040 mapped-but-unset.
@@ -299,6 +300,7 @@ def health_with_slim(tmp_path, monkeypatch):
             )
     con.commit()
     con.close()
+    convert_db(rollup)
 
     dda = tmp_path / "dda.sqlite"
     con = sqlite3.connect(dda)

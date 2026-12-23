@@ -148,8 +148,43 @@ from __future__ import annotations
 
 import sqlite3
 
-from . import db
+from . import db, store_format
+from .config import rollup_path
 from datetime import date, timedelta
+
+
+def _fmt(con) -> store_format.RollupFormat:
+    """The configured rollup file's format dictionaries, loaded
+    from the live connection. Raises StoreFormatError on a
+    non-v2 file."""
+    return store_format.RollupFormat(con, rollup_path())
+
+
+def _latest_rollup(con: sqlite3.Connection,
+                   requested: date | None) -> date | None:
+    """_latest for the rollup's format-v2 as_of (a Julian-day
+    integer — the same encoding as the slim store's d)."""
+    if requested is None:
+        row = con.execute(
+            "SELECT MAX(as_of) AS m FROM dyad_status_rollup"
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT MAX(as_of) AS m FROM dyad_status_rollup"
+            " WHERE as_of <= ?",
+            (store_format.iso_to_jd(requested.isoformat()),)
+        ).fetchone()
+    raw = row["m"] if row is not None else None
+    return date.fromisoformat(store_format.jd_to_iso(raw)) \
+        if raw is not None else None
+
+
+def _earliest_rollup(con: sqlite3.Connection) -> date | None:
+    row = con.execute(
+        "SELECT MIN(as_of) AS m FROM dyad_status_rollup").fetchone()
+    raw = row["m"] if row is not None else None
+    return date.fromisoformat(store_format.jd_to_iso(raw)) \
+        if raw is not None else None
 
 BASELINE_DAYS = 28
 MIN_BASELINE_DAYS = 14
@@ -332,8 +367,8 @@ def fetch_health(rollup_conn: sqlite3.Connection,
                  events_source: str = "mirror") -> dict:
     requested = _parse_requested(as_of)
 
-    rollup_eval = _latest(rollup_conn, "dyad_status_rollup", "as_of",
-                          requested)
+    fmt = _fmt(rollup_conn)  # format gate for the rollup reads below
+    rollup_eval = _latest_rollup(rollup_conn, requested)
     dda_eval = _latest(dda_conn, "dda", "obs_date", requested)
     if events_source == "slim":
         pb_eval = _latest_ed(events_conn, requested)
@@ -353,7 +388,7 @@ def fetch_health(rollup_conn: sqlite3.Connection,
     win_end = max(evals)
     win_iso = (win_start.isoformat(), win_end.isoformat())
 
-    rollup_first = _earliest(rollup_conn, "dyad_status_rollup", "as_of")
+    rollup_first = _earliest_rollup(rollup_conn)
     dda_first = _earliest(dda_conn, "dda", "obs_date")
     if events_source == "slim":
         pb_first = _earliest_ed(events_conn)
@@ -365,19 +400,23 @@ def fetch_health(rollup_conn: sqlite3.Connection,
     # GROUP BY in SQL, not row iteration in Python: the
     # window holds ~754k rows, and fetching them all cost
     # seconds. The grouped forms return ~200 rows.
+    win_jd = (store_format.iso_to_jd(win_iso[0]),
+              store_format.iso_to_jd(win_iso[1]))
     present_by: dict = {}
     label_by: dict = {}
-    for as_of_d, cnt in rollup_conn.execute(
+    for as_of_jd, cnt in rollup_conn.execute(
             "SELECT as_of, COUNT(*) FROM dyad_status_rollup"
             " WHERE as_of >= ? AND as_of <= ? AND v_7d > 0"
-            " GROUP BY as_of", win_iso):
-        present_by[date.fromisoformat(as_of_d)] = cnt
-    for as_of_d, label, cnt in rollup_conn.execute(
-            "SELECT as_of, label, COUNT(*) FROM dyad_status_rollup"
+            " GROUP BY as_of", win_jd):
+        present_by[date.fromisoformat(
+            store_format.jd_to_iso(as_of_jd))] = cnt
+    for as_of_jd, label_id, cnt in rollup_conn.execute(
+            "SELECT as_of, label_id, COUNT(*) FROM dyad_status_rollup"
             " WHERE as_of >= ? AND as_of <= ?"
-            " GROUP BY as_of, label", win_iso):
+            " GROUP BY as_of, label_id", win_jd):
         label_by.setdefault(
-            date.fromisoformat(as_of_d), {})[label] = cnt
+            date.fromisoformat(store_format.jd_to_iso(as_of_jd)),
+            {})[fmt.labels.get(label_id)] = cnt
     insuff_by = {d: counts.get("insufficient", 0)
                  for d, counts in label_by.items()}
     noninsuff_by = {d: sum(v for k, v in counts.items()
@@ -387,12 +426,14 @@ def fetch_health(rollup_conn: sqlite3.Connection,
     # DDA/poc_base (3) joins (covering index A: as_of, label,
     # temperature, iso1, iso2).
     rollup_pairs: dict = {}
-    for as_of_d, iso1, iso2 in rollup_conn.execute(
+    for as_of_jd, iso1, iso2 in rollup_conn.execute(
             "SELECT as_of, iso1, iso2 FROM dyad_status_rollup"
             " WHERE as_of >= ? AND as_of <= ?"
-            " AND label != 'insufficient'", win_iso):
+            " AND label_id != ?", (*win_jd,
+                                  fmt.label_ids["insufficient"])):
         rollup_pairs.setdefault(
-            date.fromisoformat(as_of_d), set()).add((iso1, iso2))
+            date.fromisoformat(store_format.jd_to_iso(as_of_jd)),
+            set()).add((iso1, iso2))
 
     # --- DDA per-day aggregates + pair sets ---
     dda_present: dict = {}
@@ -665,9 +706,12 @@ def fetch_health(rollup_conn: sqlite3.Connection,
     if rollup_eval is not None:
         try:
             row = rollup_conn.execute(
-                "SELECT vintage, build_id FROM dyad_status_rollup"
-                " WHERE as_of = ? LIMIT 1",
-                (rollup_eval.isoformat(),)).fetchone()
+                "SELECT r.vintage, s.build_id "
+                "FROM dyad_status_rollup r "
+                "JOIN ref_build_stamp s ON s.id = r.build_stamp_id"
+                " WHERE r.as_of = ? LIMIT 1",
+                (store_format.iso_to_jd(rollup_eval.isoformat()),)
+            ).fetchone()
             if row is not None:
                 prov["rollup_vintage"] = row[0]
                 prov["rollup_build_id"] = row[1]
