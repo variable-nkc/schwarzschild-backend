@@ -324,3 +324,56 @@ def test_slim_configured_but_missing_and_no_mirror_503(
                       params={"iso1": "AAA", "iso2": "BBB"})
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "db_missing"
+
+
+# --- DuckDB arm (Dan, 2026-12-28) -------------------------------------
+# The slim store served as a .duckdb file: the slim branch's
+# SQL decoded ed_events.d with SQLite's date(d + 0.5), which
+# DuckDB cannot execute (the addition promotes to DECIMAL and
+# DuckDB has no DECIMAL -> DATE cast), so every event-detail
+# read 503'd under a DuckDB slim store while the SQLite arm
+# served fine. The decode now happens in Python; these tests
+# pin payload equality across the two engines for both
+# event-detail endpoints — the coverage hole that let the
+# SQLite-only form ship (the DuckDB A/B battery covered
+# /dev/health on a slim DuckDB store but never event-detail).
+
+duckdb = pytest.importorskip("duckdb")
+
+from test_duckdb_engine import _to_duckdb  # noqa: E402
+
+
+def test_slim_duckdb_payload_matches_sqlite(paired, monkeypatch,
+                                            tmp_path):
+    twin = _to_duckdb(paired["slim"],
+                      tmp_path / "event_details.duckdb")
+    via_sqlite = _get(
+        _client(monkeypatch, slim=paired["slim"]),
+        iso1="AAA", iso2="BBB")
+    via_duckdb = _get(
+        _client(monkeypatch, slim=twin),
+        iso1="AAA", iso2="BBB")
+    assert via_duckdb["data"] == via_sqlite["data"]
+    assert via_duckdb["data"]["windows"]["28"]["n_events"] == 6
+    assert "slim event store" in \
+        via_duckdb["provenance"]["message"]
+
+
+def test_slim_duckdb_group_matches_sqlite(paired, monkeypatch,
+                                          tmp_path):
+    twin = _to_duckdb(paired["slim"],
+                      tmp_path / "event_details.duckdb")
+    lite_client = _client(monkeypatch, slim=paired["slim"])
+    duck_client = _client(monkeypatch, slim=twin)
+    for kind, key in (("outlet", "news.example.com"),
+                      ("geo", "1"),
+                      ("subtype", "GOV"),
+                      ("actor_target", "TARGET CITY")):
+        params = dict(iso1="AAA", iso2="BBB", as_of="2026-09-30",
+                      window="28", kind=kind, key=key)
+        a = lite_client.get("/dev/event-detail/group",
+                            params=params)
+        b = duck_client.get("/dev/event-detail/group",
+                            params=params)
+        assert a.status_code == b.status_code == 200, b.text
+        assert b.json()["data"] == a.json()["data"], kind

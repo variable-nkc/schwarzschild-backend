@@ -14,7 +14,11 @@ columns read here (ed_events / ed_geos / ed_actors /
 ed_domains, with gdelt_codes_country and
 gdelt_codes_actor_subtype carried verbatim). The slim store's
 two encodings are undone at load: ed_events.d is a Julian-day
-integer (decoded as date(d + 0.5)), and an event's
+integer (decoded in Python by _decode_ed_date — the
+SQLite date(d + 0.5) form is not portable: DuckDB promotes
+the addition to DECIMAL and has no DECIMAL -> DATE cast,
+which 503'd every slim-DuckDB event-detail read until
+2026-12-28), and an event's
 actor2_parent_code is the actor's own parent_code on
 ed_actors (verified identical on every event of the span,
 2026-11-25), so the row dicts the payload builders see are
@@ -207,8 +211,10 @@ def _encode_ed_date(iso: str) -> int:
     return date.fromisoformat(iso).toordinal() + _ED_DATE_OFFSET
 
 
-def _decode_ed_date(d: int) -> str:
-    return date.fromordinal(d - _ED_DATE_OFFSET).isoformat()
+def _decode_ed_date(d) -> str:
+    # int() first: a DuckDB store may hand the Julian day
+    # back as a Decimal, which date.fromordinal rejects.
+    return date.fromordinal(int(d) - _ED_DATE_OFFSET).isoformat()
 
 
 def connect(path: Path) -> db.Connection:
@@ -889,7 +895,7 @@ def _load_rows(
         # ed_events column.
         raw = conn.execute(
             """
-            SELECT date(e.d + 0.5) AS d, e.cameo AS cameo_code,
+            SELECT e.d AS d, e.cameo AS cameo_code,
                    e.geo_id AS geo_id,
                    g.full_name AS geo_name, g.adm1_code AS adm1,
                    g.type_code AS geo_type, g.latitude AS lat,
@@ -934,6 +940,15 @@ def _load_rows(
     # unresolved geos are excluded from every panel.
     rows = [dict(r) for r in raw
             if r["geo_country"] in (iso1, iso2)]
+    if source == "slim":
+        # The slim query selects e.d raw (the Julian-day
+        # integer) rather than decoding in SQL: SQLite's
+        # date(d + 0.5) has no DuckDB equivalent (the
+        # addition promotes to DECIMAL, which DuckDB will
+        # not cast to DATE), so the decode happens here,
+        # in Python, for both engines.
+        for r in rows:
+            r["d"] = _decode_ed_date(r["d"])
 
     # Actor-name resolution: chunked IN-probes against the
     # actors table's key (rewritten 2026-12-21, Dan's call).
