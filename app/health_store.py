@@ -243,8 +243,10 @@ def _ed_encode(day: date) -> int:
     return day.toordinal() + _ED_DATE_OFFSET
 
 
-def _ed_decode(raw: int) -> date:
-    return date.fromordinal(raw - _ED_DATE_OFFSET)
+def _ed_decode(raw) -> date:
+    # int(): a DuckDB store may return the Julian day as a
+    # Decimal, which date.fromordinal rejects (2026-12-28).
+    return date.fromordinal(int(raw) - _ED_DATE_OFFSET)
 
 
 def _latest_ed(con: sqlite3.Connection,
