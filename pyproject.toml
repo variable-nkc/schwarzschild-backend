@@ -1,0 +1,27 @@
+# Packaging for the schwarzschild backend, so the `app` package
+# can be pip-installed as a library — the shipped standalone
+# installs it into its venv and the frontend's local client
+# imports app.local_connector in-process (see
+# docs/STANDALONE_TRANSPORT_DESIGN.md). The hosted deployment
+# keeps installing requirements.txt; the dependency list below
+# mirrors it.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schwarzschild-backend"
+version = "0.1.0"
+description = "Serving layer over precomputed schwarzschild analytics products, with an in-process connector for standalone installs."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "duckdb==2.0.1",
+    "uvicorn>=0.30",
+    "pydantic>=2.0",
+    "python-dotenv>=1.0",
+    "numpy>=2.0",
+]
+
+[tool.setuptools]
+packages = ["app"]
