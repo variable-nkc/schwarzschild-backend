@@ -1,10 +1,17 @@
-# Packaging for the schwarzschild backend, so the `app` package
-# can be pip-installed as a library — the shipped standalone
-# installs it into its venv and the frontend's local client
-# imports app.local_connector in-process (see
-# docs/STANDALONE_TRANSPORT_DESIGN.md). The hosted deployment
-# keeps installing requirements.txt; the dependency list below
-# mirrors it.
+# Packaging for the schwarzschild backend, so the backend
+# package can be pip-installed as a library — the shipped
+# standalone installs it into its venv and the frontend's local
+# client imports its local_connector in-process (see
+# docs/STANDALONE_TRANSPORT_DESIGN.md). The installed package is
+# named schwarzschild_backend, NOT app: the source directory
+# keeps the name app/ (the hosted deployment runs
+# `uvicorn app.main:app` from the checkout), but an installed
+# `app` package would be shadowed by the frontend's own app.py
+# entry-point module on sys.path (found in testing, 2026-12-29).
+# The package-dir mapping below installs app/'s contents under
+# the schwarzschild_backend name; relative imports inside the
+# package are unaffected. The hosted deployment keeps installing
+# requirements.txt; the dependency list below mirrors it.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
@@ -24,4 +31,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["app"]
+packages = ["schwarzschild_backend"]
+
+[tool.setuptools.package-dir]
+schwarzschild_backend = "app"

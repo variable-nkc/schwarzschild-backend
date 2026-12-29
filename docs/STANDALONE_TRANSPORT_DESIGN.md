@@ -1,8 +1,16 @@
 # Standalone in-process transport — design note
 
-**Status:** design note only, written at Dan's commission 2026-12-29. Nothing
-here is built. The decision this note supports: whether to commission the
-Phase 0 extraction (§8), and the four open questions in §9.
+**Status:** BUILT 2026-12-29 (Dan commissioned the build the same day, as
+spec'ed, available in all modes, all currently supported features) on
+branch `feat/standalone-transport` in both repos — backend: service-layer
+extraction (Phase 0), `LocalConnector`, transport A/B battery, packaging;
+frontend: `LocalClient`, `BACKEND_TRANSPORT` selection, tests. Suite
+results and the one design amendment (the installed package name, §6) are
+recorded in the build report in the main chat, 2026-12-29. Merging the
+branches is Dan's call. The four questions in §9 were resolved by the
+commission: local mode is available in all modes (Q2), the surface is all
+25 operations (Q4), development discovery is `BACKEND_LOCAL_PATH` as
+proposed (Q1), and Q3 was overtaken by the §6 amendment.
 
 **Code state this note is written against:** backend `dev/v01-demo` @
 `ec92c3b`, frontend `dev/v01-demo` @ `a4cf267`. Line counts and inventories
@@ -230,9 +238,21 @@ Dan's rule, adopted as stated on 2026-12-21:
 ## 6. Packaging the standalone
 
 - Add packaging metadata (`pyproject.toml`) to the backend repo so the
-  `app` package installs with `pip`. The package keeps its current name,
-  `app` — generic, but the standalone venv is dedicated, so no collision
-  arises in practice (open question 3, §9).
+  backend package installs with `pip`. **Amendment (2026-12-29, found
+  during the build):** the installed package is named
+  `schwarzschild_backend`, not `app`. The original reasoning — a
+  dedicated venv, so no collision — missed that the *frontend's own
+  entry point is a module named `app.py`* which Streamlit places on
+  `sys.path` ahead of site-packages: an installed `app` package would
+  be shadowed by it, and a speculative `import app` would execute the
+  Streamlit script. The source directory keeps the name `app/` (the
+  hosted deployment runs `uvicorn app.main:app` from the checkout);
+  the pyproject's package-dir mapping installs its contents under
+  `schwarzschild_backend`, relative imports are unaffected, and the
+  frontend's local client locates candidates with `find_spec`
+  (never executing a same-named non-package module): the
+  `BACKEND_LOCAL_PATH` checkout's `app` in development, then the
+  installed `schwarzschild_backend`.
 - Runtime dependencies in local mode are the backend's minus the server:
   the service layer and connector import neither FastAPI, pydantic, nor
   uvicorn, so the standalone need not install them; the frontend gains
@@ -294,6 +314,11 @@ Dan's rule, adopted as stated on 2026-12-21:
 3. **The `app` package name:** keep (zero refactor, dedicated venv) or
    rename to something namespaced (a wider, riskier change touching
    every import in the backend repo). This note recommends keep.
+   *(Build amendment: the collision is with the frontend's own
+   `app.py`, not with anything in the venv — resolved by naming only
+   the* installed *package `schwarzschild_backend` via the pyproject
+   package-dir mapping; the source tree and every import in it are
+   untouched. See §6.)*
 4. **Standalone surface scope:** all 25 operations (this note's
    assumption — the connector's cost is per-operation delegation, and
    partial coverage means the standalone silently lacks pages), or
